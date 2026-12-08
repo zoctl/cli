@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   # Ubuntu only: every binary is cross-compiled there, and hosted macOS
-  # runners can sit queued until GitHub cancels the job. CI still tests macOS.
+  # runners can sit queued until GitHub cancels the job.
   test:
     runs-on: ubuntu-latest
     steps:
