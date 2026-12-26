@@ -47,7 +47,7 @@ func TestMoveEnvSharedNames(t *testing.T) {
 		{Name: "a", Kind: "objects", From: "s3://one?region=us-east-1", To: "gs://one"},
 		{Name: "b", Kind: "objects", From: "s3://two?region=us-east-1", To: "gs://two"},
 	}}
-	env := moveEnv(m, false)
+	env := moveEnv(m, noStandbyKeys)
 	for name, want := range map[string]string{
 		"SOURCE_AWS_ACCESS_KEY_ID": "synthetic-key", "SOURCE_AWS_SECRET_ACCESS_KEY": "synthetic-secret", "TARGET_GOOGLE_OAUTH_ACCESS_TOKEN": "synthetic-token",
 	} {

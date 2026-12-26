@@ -100,7 +100,7 @@ func TestStandbyCommands(t *testing.T) {
 		t.Fatal("the old side's write key was read for a reverse sync that can't run")
 	}
 	step(false, "a reverse sync before the cutover", err)
-	// The console's status has no word for a reverse sync.
+	// Reporting still requires a move ID and a paired workspace.
 	setEnv(true)
 	step(false, "sync -back -report", syncData([]string{"-move", move, "-workspace", ws, "-back", "-report"}, &out, typeBack(&out)))
 
@@ -133,6 +133,13 @@ func TestStandbyCommands(t *testing.T) {
 		t.Fatal("DNS went back")
 	}
 
+	setEnv(false)
+	err = cutover([]string{"-move", move, "-workspace", ws, "-back", "-check"}, &out, strings.NewReader(""))
+	if !errors.Is(err, datasync.ErrBlocked) || !strings.Contains(out.String(), "return  blocked") {
+		t.Fatalf("readiness %v: %s", err, &out)
+	}
+	step(false, "read-only check while behind", err)
+
 	// The source's read-only keys don't open the old side for writing.
 	setEnv(false)
 	step(false, "a reverse sync without STANDBY_ keys", syncData([]string{"-move", move, "-workspace", ws, "-back"}, &out, typeBack(&out)))
@@ -147,7 +154,7 @@ func TestStandbyCommands(t *testing.T) {
 	}
 
 	setEnv(true)
-	step(true, "sync -back", syncData([]string{"-move", move, "-workspace", ws, "-back", "-every", "1s", "-rounds", "1"}, &out, typeBack(&out)))
+	step(true, "sync -back", syncData([]string{"-move", move, "-workspace", ws, "-back", "-every", "1s", "-rounds", "2", "-verify-every", "1"}, &out, typeBack(&out)))
 	if os.Getenv("STANDBY_S3_SECRET_ACCESS_KEY") != "" {
 		t.Fatal("the old side's write key stayed in the environment")
 	}
@@ -170,11 +177,29 @@ func TestStandbyCommands(t *testing.T) {
 	if err != nil || !strings.Contains(out.String(), "the old side has everything the target has") {
 		t.Fatalf("sync -back -check: %v\n%s", err, out.String())
 	}
+	if os.Getenv("STANDBY_S3_SECRET_ACCESS_KEY") == "" {
+		t.Fatal("check consumed a standby write key")
+	}
 	step(true, "sync -back -check", err)
 
-	// Now the return goes through, on the source's read-only keys.
 	setEnv(false)
+	err = cutover([]string{"-move", move, "-workspace", ws, "-back", "-check"}, &out, strings.NewReader(""))
+	if err != nil || !strings.Contains(out.String(), "Return checks passed") || zone.records["reca"] != nil || oldWrites() != 2 {
+		t.Fatalf("readiness %v: %s", err, &out)
+	}
+	step(true, "read-only return check", err)
+	err = RecoveryReport([]string{"-move", move, "-workspace", ws}, &out)
+	if !strings.Contains(out.String(), "3 of 3 checks verified") || !strings.Contains(out.String(), "1 of 2 checks verified") {
+		t.Fatalf("scheduled checks: %s", &out)
+	}
+	step(true, "recovery history", err)
+
+	// Now the return goes through, on the source's read-only keys.
+	setEnv(true)
 	step(true, "cutover -back", cutover([]string{"-move", move, "-workspace", ws, "-back"}, &out, typeBack(&out)))
+	if os.Getenv("STANDBY_S3_SECRET_ACCESS_KEY") == "" {
+		t.Fatal("DNS return consumed a bucket write key")
+	}
 	for _, rec := range zone.records {
 		if rec["content"] != "198.51.100.7" {
 			t.Fatalf("not back: %v", rec)

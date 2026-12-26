@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zoctl/cli/internal/recovery"
 )
 
 // DefaultConsole is the hosted console.
@@ -36,7 +38,7 @@ var (
 )
 
 const (
-	maxResponse = 1 << 20
+	maxResponse = 2 << 20 // up to 64 moves with 64 dataset observations each
 	timeout     = 30 * time.Second
 )
 
@@ -110,20 +112,25 @@ type Finding struct {
 // Move is one move as the console shows it. A runner reports only codes,
 // counts and times, so there are no names here.
 type Move struct {
-	ID          string    `json:"id"`
-	Source      string    `json:"source"`
-	Target      string    `json:"target"`
-	Stage       string    `json:"stage"`
-	Freshness   string    `json:"freshness"`
-	Counts      Counts    `json:"counts"`
-	LagSeconds  int       `json:"lag_seconds"`
-	Findings    []Finding `json:"findings"`
-	Ready       bool      `json:"ready"`
-	Attention   bool      `json:"attention"`
-	Runner      string    `json:"runner,omitempty"`
-	Observed    time.Time `json:"observed"`
-	Received    time.Time `json:"received"`
-	ReturnUntil time.Time `json:"return_until,omitzero"`
+	Recovery      *recovery.Snapshot `json:"recovery,omitempty"`
+	Drill         *recovery.Snapshot `json:"drill,omitempty"`
+	BillingEvent  string             `json:"billing_event,omitempty"`
+	BillingAt     time.Time          `json:"billing_at,omitzero"`
+	RecoveryStale bool               `json:"recovery_stale,omitempty"`
+	ID            string             `json:"id"`
+	Source        string             `json:"source"`
+	Target        string             `json:"target"`
+	Stage         string             `json:"stage"`
+	Freshness     string             `json:"freshness"`
+	Counts        Counts             `json:"counts"`
+	LagSeconds    int                `json:"lag_seconds"`
+	Findings      []Finding          `json:"findings"`
+	Ready         bool               `json:"ready"`
+	Attention     bool               `json:"attention"`
+	Runner        string             `json:"runner,omitempty"`
+	Observed      time.Time          `json:"observed"`
+	Received      time.Time          `json:"received"`
+	ReturnUntil   time.Time          `json:"return_until,omitzero"`
 }
 
 // StartLogin asks the console for a code to type.

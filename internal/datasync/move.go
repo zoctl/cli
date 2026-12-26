@@ -74,7 +74,8 @@ type Move struct {
 	// Cutover is the DNS a cutover changes, when the move has one.
 	Cutover *Cutover `json:"cutover,omitempty"`
 
-	raw []byte
+	raw    []byte
+	legacy bool
 }
 
 // Limits are what one approval covers, for every dataset together.
@@ -138,7 +139,7 @@ func ParseMove(b []byte) (Move, error) {
 	var m Move
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&m) != nil || dec.More() {
+	if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF {
 		return Move{}, refused("json: one object, with no field this version doesn't know")
 	}
 	if err := m.check(); err != nil {

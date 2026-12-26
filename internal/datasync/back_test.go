@@ -624,8 +624,8 @@ func TestASecondCutoverPlanIsRefusedOnceCutOver(t *testing.T) {
 }
 
 // A cutover that dies between making the way back and saving its state
-// leaves a slot nothing else knows of. The next plan says so without writing
-// anything, and the next cutover drops it before making its own.
+// leaves a slot that can't be attributed safely. The next plan says so
+// without writing anything and blocks until the operator resolves it.
 func TestAWayBackLeftByACrashIsReported(t *testing.T) {
 	f, _ := newStandby(t)
 	ctx := context.Background()
@@ -635,15 +635,18 @@ func TestAWayBackLeftByACrashIsReported(t *testing.T) {
 	f.dst.slots[backName_] = [3]string{"pgoutput", "logical", "true"}
 	f.dst.pubs[backName_] = true
 	p, err := f.cut.Plan(ctx, f.w, false)
-	if err != nil || p.Blocked || !slices.Contains(p.Findings, findingWayBackLeft) {
+	if err != nil || !p.Blocked || !slices.Contains(p.Findings, findingWayBackLeft) {
 		t.Fatalf("plan after a crash: %v %+v", err, p)
 	}
 	if len(f.dst.execs) != 0 || len(f.src.execs) != 0 {
 		t.Fatalf("a plan wrote: %q %q", f.dst.execs, f.src.execs)
 	}
-	if _, err := f.cut.Apply(ctx, f.w, p, p.Digest); err != nil {
-		t.Fatalf("apply: %v", err)
+	if _, err := f.cut.Apply(ctx, f.w, p, p.Digest); !errors.Is(err, ErrBlocked) || !f.dst.pubs[backName_] || !pendingBack(f.w) {
+		t.Fatalf("unowned resources were touched: %v", err)
 	}
+	delete(f.dst.pubs, backName_)
+	delete(f.dst.slots, backName_)
+	cutOver(t, f)
 	if pendingBack(f.w) {
 		t.Fatal("a cutover that saved its state left the mark")
 	}

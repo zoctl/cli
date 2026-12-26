@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zoctl/cli/internal/datasync"
+	"github.com/zoctl/cli/internal/recovery"
 	"github.com/zoctl/cli/internal/transfer"
 )
 
@@ -46,16 +47,17 @@ type Paired struct {
 
 // Report is the console's status schema. It has no field a name could go in.
 type Report struct {
-	Move        string    `json:"move"`
-	Source      string    `json:"source"`
-	Target      string    `json:"target"`
-	Stage       string    `json:"stage"`
-	Counts      Counts    `json:"counts"`
-	LagSeconds  int       `json:"lag_seconds"`
-	Findings    []string  `json:"findings,omitempty"`
-	Ready       bool      `json:"ready"`
-	Observed    time.Time `json:"observed"`
-	ReturnUntil time.Time `json:"return_until,omitzero"`
+	Recovery    *recovery.Snapshot `json:"recovery,omitempty"`
+	Move        string             `json:"move"`
+	Source      string             `json:"source"`
+	Target      string             `json:"target"`
+	Stage       string             `json:"stage"`
+	Counts      Counts             `json:"counts"`
+	LagSeconds  int                `json:"lag_seconds"`
+	Findings    []string           `json:"findings,omitempty"`
+	Ready       bool               `json:"ready"`
+	Observed    time.Time          `json:"observed"`
+	ReturnUntil time.Time          `json:"return_until,omitzero"`
 	// Switched is when a finished cutover was made, and Returned when a
 	// finished return was: only the report that says one is done has
 	// either. The console counts a move's 30 days from Switched.
@@ -188,9 +190,21 @@ func FromSync(m datasync.Move, st datasync.Status) Report {
 func FromCut(m datasync.Move, stage string, p datasync.CutPlan, now time.Time) Report {
 	r := Report{Move: m.ID, Source: m.Source, Target: m.Target, Stage: stage, Findings: p.Findings,
 		Observed: now.UTC().Truncate(time.Second), Counts: Counts{Planned: p.Change, Verified: p.Already}}
+	for _, code := range p.Findings {
+		if code == "dns_changed" {
+			r.Counts.Alerts++
+			if stage == "verified" || stage == "paused" {
+				r.Stage = "failed"
+				return r
+			}
+		}
+		if code == "return_slot_left" {
+			r.Counts.Alerts++
+		}
+	}
 	switch {
 	case stage == "verified":
-		r.Ready = true
+		r.Ready = r.Counts.Alerts == 0 && !p.Blocked
 		r.ReturnUntil = p.ReturnUntil.UTC().Truncate(time.Second)
 		r.Counts.Created = p.Change
 		if !p.Back && !p.At.IsZero() {

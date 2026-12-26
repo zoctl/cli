@@ -57,7 +57,7 @@ const (
 
 // standing reports whether w holds a finished cutover that hasn't been
 // switched back, in whole or in part: the target is the side taking writes.
-func standing(w *transfer.Workspace) (bool, error) {
+func standing(w *transfer.Workspace, m *Move) (bool, error) {
 	var st cutState
 	err := w.Load(cutoverState, &st)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -66,12 +66,18 @@ func standing(w *transfer.Workspace) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if m != nil && !st.matches(*m) {
+		return false, ErrWorkspaceMove
+	}
 	return st.Complete && st.Returned == nil && st.Returning == nil, nil
 }
 
 // Standing reports whether w holds a finished cutover that hasn't been
 // switched back, which is when a reverse sync may run.
-func Standing(w *transfer.Workspace) (bool, error) { return standing(w) }
+func Standing(w *transfer.Workspace) (bool, error) { return standing(w, nil) }
+
+// StandingFor checks that the active cutover belongs to this exact move.
+func StandingFor(w *transfer.Workspace, m Move) (bool, error) { return standing(w, &m) }
 
 // OpenBack opens every dataset of m the other way round, for a reverse
 // sync: the target is read and the old side is written, with the old side's
@@ -90,9 +96,10 @@ func OpenBack(m Move, o Options) (*Sync, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	s := &Sync{move: m, now: o.Now, back: true}
+	s := &Sync{move: m, now: o.Now, back: true, checkOnly: o.CheckOnly}
+	o.namespace = m.replicationNamespace()
 	for _, d := range m.Datasets {
-		ds, err := openBack(d, o, true)
+		ds, err := openBack(d, o, !o.CheckOnly)
 		if err != nil {
 			s.Close()
 			return nil, err
@@ -142,6 +149,7 @@ func openBack(d Dataset, o Options, write bool) (dataset, error) {
 // database with a way back needs its STANDBY_ URL, since a return sets the
 // old side's sequences.
 func OpenReturn(m Move, o Options, settle time.Duration) (*Cut, error) {
+	o.namespace = m.replicationNamespace()
 	c, err := OpenCut(m, o, settle)
 	if err != nil {
 		return nil, err
@@ -181,53 +189,54 @@ type positioned interface {
 // target as it was and the target has nothing it didn't have at the
 // cutover; a bucket that fails that is asked the other way round, which a
 // reverse sync makes true.
-func (c *Cut) behind(ctx context.Context, saved cutState) ([]string, error) {
-	var codes []string
-	add := func(code string) {
-		for _, have := range codes {
-			if have == code {
-				return
-			}
-		}
-		codes = append(codes, code)
-	}
+func (c *Cut) behind(ctx context.Context, saved cutState, p *CutPlan) error {
+	p.Data = nil
 	for i, d := range c.Sync.sets {
 		rev := c.reverse(i)
+		var st DatasetStatus
+		var err error
+		if pg, ok := rev.(*pgSet); ok && !pg.returnPath(ctx, saved) {
+			addFinding(p, findingReturnSetup, true)
+			p.Data = append(p.Data, DatasetStatus{Kind: "postgres", Findings: []string{findingReturnSetup}})
+			continue
+		}
 		if _, ok := rev.(positioned); ok {
-			st, err := rev.Check(ctx)
+			st, err = rev.Check(ctx)
+		} else {
+			st, err = d.Check(ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if !st.Verified {
-				add(findingStandbyBehind)
+			same := st.Extra == 0
+			if i < len(saved.Extras) {
+				same = st.extras == saved.Extras[i]
 			}
-			continue
+			st.Verified = st.Verified && same
+			if pg, ok := d.(*pgSet); ok && st.Verified {
+				// Counts cannot detect an UPDATE on a one-way target.
+				st.Verified = false
+				if !pg.twoWay {
+					st.Verified, err = pg.sameRows(ctx)
+				}
+			}
+			if !st.Verified && rev != nil && err == nil {
+				st, err = rev.Check(ctx)
+			}
 		}
-		st, err := d.Check(ctx)
 		if err != nil {
-			return nil, err
-		}
-		// A cutover from before the workspace kept this can only be
-		// told apart when the target has nothing of its own at all.
-		same := st.Extra == 0
-		if i < len(saved.Extras) {
-			same = st.extras == saved.Extras[i]
-		}
-		if st.Verified && same {
-			continue
-		}
-		if rev == nil {
-			add(findingNoFailback)
-			continue
-		}
-		if st, err = rev.Check(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		if !st.Verified {
-			add(findingStandbyBehind)
+			code := findingStandbyBehind
+			if rev == nil {
+				code = findingNoFailback
+			}
+			addFinding(p, code, true)
+			st.Findings = append(st.Findings, code)
 		}
+		p.Data = append(p.Data, st)
 	}
-	return codes, nil
+	return nil
 }
 
 // backPositions reads where the target's writes are, for each dataset with
@@ -274,26 +283,13 @@ func (c *Cut) settleBack(ctx context.Context, p *CutPlan, saved cutState) error 
 			return ErrBlocked
 		}
 	}
-	codes, err := c.behind(ctx, saved)
-	if err != nil {
+	if err := c.behind(ctx, saved, p); err != nil {
 		return err
 	}
-	for _, code := range codes {
-		addFinding(p, code, true)
-	}
-	if len(codes) > 0 {
+	if p.Blocked {
 		return ErrBlocked
 	}
-	for i := range c.Sync.sets {
-		if s, ok := c.reverse(i).(interface {
-			Sequences(context.Context) (int, error)
-		}); ok {
-			if _, err := s.Sequences(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return c.sequencePlan(ctx, p, true)
 }
 
 // ways is how many of the move's databases have a way back.
@@ -330,7 +326,7 @@ func (c *Cut) dropBack(ctx context.Context, w *transfer.Workspace, p *CutPlan) {
 	defer cancel()
 	left := false
 	for _, d := range c.Sync.sets {
-		if set, ok := d.(*pgSet); ok && set.twoWay && set.endBack(ctx) != nil {
+		if set, ok := d.(*pgSet); ok && set.twoWay && set.owner != "" && set.endBack(ctx) != nil {
 			addFinding(p, findingWayBackLeft, false)
 			left = true
 		}

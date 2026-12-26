@@ -186,6 +186,7 @@ func (g *goRedis) Dump(ctx context.Context, keys []string) ([]rdValue, error) {
 	if _, err := p.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return nil, ErrRedis
 	}
+	sampled := time.Now()
 	out := make([]rdValue, len(keys))
 	for i := range keys {
 		payload, err := dumps[i].Result()
@@ -206,7 +207,7 @@ func (g *goRedis) Dump(ctx context.Context, keys []string) ([]rdValue, error) {
 		case ttl < 0:
 			ttl = -1
 		}
-		out[i] = rdValue{Present: true, Payload: payload, TTL: ttl}
+		out[i] = rdValue{Present: true, Payload: payload, TTL: ttl, sampled: sampled}
 	}
 	return out, nil
 }
@@ -302,6 +303,11 @@ func (g *goRedis) Restore(ctx context.Context, items []rdItem) error {
 		ttl := it.TTL
 		if ttl < 0 {
 			ttl = 0 // RESTORE's 0 is no expiry
+		} else if !it.sampled.IsZero() {
+			ttl -= time.Since(it.sampled)
+			if ttl < time.Millisecond {
+				ttl = time.Millisecond
+			}
 		}
 		p.RestoreReplace(ctx, it.Key, ttl, it.Payload)
 	}

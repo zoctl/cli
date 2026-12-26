@@ -32,19 +32,23 @@ type twoWay struct {
 
 func newTwoWay(t *testing.T) *twoWay {
 	l := newLive(t)
+	var backID string
 	t.Cleanup(func() {
+		if backID == "" {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		// The old side's subscription first, let go of its slot, or its
 		// database can't be dropped.
 		if c, err := pgx.Connect(ctx, l.src); err == nil {
-			for _, sql := range []string{"ALTER SUBSCRIPTION zoctl_back_orders DISABLE", "ALTER SUBSCRIPTION zoctl_back_orders SET (slot_name = NONE)", "DROP SUBSCRIPTION zoctl_back_orders"} {
+			for _, sql := range []string{"ALTER SUBSCRIPTION " + backID + " DISABLE", "ALTER SUBSCRIPTION " + backID + " SET (slot_name = NONE)", "DROP SUBSCRIPTION " + backID} {
 				c.Exec(ctx, sql)
 			}
 			c.Close(ctx)
 		}
 		if c, err := pgx.Connect(ctx, l.dst); err == nil {
-			c.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'zoctl_back_orders' AND NOT active AND database = current_database()")
+			c.Exec(ctx, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active AND database = current_database()", backID)
 			c.Close(ctx)
 		}
 	})
@@ -55,6 +59,7 @@ func newTwoWay(t *testing.T) *twoWay {
 	if err != nil {
 		t.Fatal(err)
 	}
+	backID = backName(m.Datasets[0], m.identity())
 	// What the old side connects to the target as: a role on the target
 	// that can replicate and nothing more. The reverse copies no table,
 	// so it reads none.
@@ -102,7 +107,7 @@ func (l *twoWay) cut(back bool) *Cut {
 	c := &Cut{Sync: l.forward(), Zone: l.zone, Client: &http.Client{Transport: healthCheck(200)}, Settle: 2 * time.Second}
 	if back {
 		for _, d := range l.move.Datasets {
-			ds, err := openBack(d, Options{Env: l.env}, false)
+			ds, err := openBack(d, Options{Env: l.env, namespace: l.move.identity()}, false)
 			if err != nil {
 				l.t.Fatal(err)
 			}
@@ -150,6 +155,7 @@ func (l *twoWay) same(what string) {
 // DNS zone is in memory.
 func TestLivePostgresBothWays(t *testing.T) {
 	l := newTwoWay(t)
+	backID := backName(l.move.Datasets[0], l.move.identity())
 	ctx := context.Background()
 	const here = `subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())`
 
@@ -174,10 +180,10 @@ func TestLivePostgresBothWays(t *testing.T) {
 	}
 
 	l.apply(false)
-	if got := l.value(l.dst, `SELECT count(*)::text FROM pg_replication_slots WHERE slot_name = 'zoctl_back_orders' AND plugin = 'pgoutput'`); got != "1" {
+	if got := l.value(l.dst, `SELECT count(*)::text FROM pg_replication_slots WHERE slot_name = $1 AND plugin = 'pgoutput'`, backID); got != "1" {
 		t.Fatalf("%s slots for the way back on the target", got)
 	}
-	if got := l.value(l.dst, `SELECT count(*)::text FROM pg_publication_tables WHERE pubname = 'zoctl_back_orders'`); got != "2" {
+	if got := l.value(l.dst, `SELECT count(*)::text FROM pg_publication_tables WHERE pubname = $1`, backID); got != "2" {
 		t.Fatalf("the way back publishes %s tables", got)
 	}
 	if got, want := l.value(l.dst, `SELECT last_value::text FROM orders_id_seq`), l.value(l.src, `SELECT last_value::text FROM orders_id_seq`); got != want {
@@ -211,7 +217,7 @@ func TestLivePostgresBothWays(t *testing.T) {
 	if got := l.value(l.src, `SELECT note FROM orders ORDER BY id DESC LIMIT 1`); got != "on the target" {
 		t.Fatalf("the target's row didn't reach the old side: %s", got)
 	}
-	if got := l.value(l.src, `SELECT subenabled::text || ' ' || suborigin FROM pg_subscription WHERE subname = 'zoctl_back_orders' AND `+here); got != "false none" {
+	if got := l.value(l.src, `SELECT subenabled::text || ' ' || suborigin FROM pg_subscription WHERE subname = $1 AND `+here, backID); got != "false none" {
 		t.Fatalf("the old side's subscription after the run: %s", got)
 	}
 	// More writes, and a second window takes the subscription up again.
@@ -230,7 +236,7 @@ func TestLivePostgresBothWays(t *testing.T) {
 	if got, want := l.value(l.src, `SELECT last_value::text FROM orders_id_seq`), l.value(l.dst, `SELECT last_value::text FROM orders_id_seq`); got != want {
 		t.Fatalf("the old side's sequence at %s, the target's at %s", got, want)
 	}
-	if got := l.value(l.dst, `SELECT (SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'zoctl_back_orders')::text || ' ' || (SELECT count(*) FROM pg_publication WHERE pubname = 'zoctl_back_orders')::text`); got != "0 0" {
+	if got := l.value(l.dst, `SELECT (SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1)::text || ' ' || (SELECT count(*) FROM pg_publication WHERE pubname = $1)::text`, backID); got != "0 0" {
 		t.Fatalf("slots and publications the return left on the target: %s", got)
 	}
 	if got, _, _ := l.zone.Get(ctx, wwwOld.Name, "A"); !got.Equal(wwwOld) {

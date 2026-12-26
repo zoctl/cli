@@ -48,6 +48,7 @@ type fakePG struct {
 	noFreeSlot bool
 	peeks      int
 	hidden     [][]string      // sequences the role can't read
+	ambiguous  bool            // a default depends on a sequence it doesn't own
 	failExec   string          // a statement starting with this fails
 	theirs     map[string]bool // subscriptions on another slot or publication
 	asked      [][2]string     // the slot and publication a subscription was held to
@@ -73,6 +74,22 @@ func newPG() *fakePG {
 
 func (f *fakePG) Close() {}
 
+// Model equal-count changes by advancing the fake's write position.
+func (f *fakePG) contents(_ context.Context, tables []table) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var parts [][]byte
+	parts = append(parts, []byte(f.lsn))
+	for _, t := range tables {
+		n, ok := f.tables[t.ident()]
+		if !ok {
+			return "", ErrPostgres
+		}
+		parts = append(parts, []byte(t.ident()), []byte(strconv.Itoa(n)))
+	}
+	return transfer.Digest(parts...), nil
+}
+
 func (f *fakePG) Rows(_ context.Context, sql string, args ...any) ([][]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -83,6 +100,13 @@ func (f *fakePG) Rows(_ context.Context, sql string, args ...any) ([][]string, e
 	}
 	row := func(v ...string) [][]string { return [][]string{v} }
 	switch {
+	case sql == ambiguousSequence:
+		return row(strconv.FormatBool(f.ambiguous)), nil
+	case sql == publicationID:
+		if f.pubs[arg] {
+			return row("1/2"), nil
+		}
+		return nil, nil
 	case strings.HasPrefix(sql, "SELECT system_identifier::text"):
 		if f.noSystem {
 			return nil, ErrPostgres
@@ -177,6 +201,11 @@ func (f *fakePG) Rows(_ context.Context, sql string, args ...any) ([][]string, e
 			return nil, nil
 		}
 		return row(strconv.FormatInt(f.lag, 10), strconv.FormatBool(f.active > 0)), nil
+	case strings.HasPrefix(sql, "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)"):
+		if _, ok := f.slots[arg]; !ok {
+			return nil, nil
+		}
+		return row(strconv.FormatInt(f.lag+4096, 10)), nil
 	case strings.HasPrefix(sql, "SELECT active::text FROM pg_replication_slots"):
 		if _, ok := f.slots[arg]; !ok {
 			return nil, nil
@@ -225,6 +254,9 @@ func (f *fakePG) Rows(_ context.Context, sql string, args ...any) ([][]string, e
 		f.made = append(f.made, arg)
 		return row("0/1"), nil
 	case strings.HasPrefix(sql, "SELECT pg_drop_replication_slot("):
+		if f.slots[arg] != [3]string{"pgoutput", "logical", "true"} || args[1] != "1/2" || !f.pubs[arg] {
+			return nil, nil
+		}
 		if _, ok := f.slots[arg]; !ok || f.active > 0 {
 			return nil, ErrPostgres
 		}
@@ -239,8 +271,29 @@ func (f *fakePG) Rows(_ context.Context, sql string, args ...any) ([][]string, e
 			return nil, errors.New("relation does not exist")
 		}
 		return row(strconv.Itoa(n)), nil
-	case strings.HasPrefix(sql, "SELECT schemaname::text, sequencename::text, last_value::text"):
-		return f.seqs, nil
+	case sql == sequenceOwners:
+		if arg != `"public"."orders"` {
+			return nil, nil
+		}
+		var out [][]string
+		for _, seq := range []string{"orders_id_seq", "audit_id_seq"} {
+			_, exists := f.setvals[`"public"."`+seq+`"`]
+			val, access := "", "true"
+			for _, r := range f.seqs {
+				if r[0] == "public" && r[1] == seq {
+					val, exists = r[2], true
+				}
+			}
+			for _, r := range f.hidden {
+				if r[0] == "public" && r[1] == seq {
+					access, exists = "false", true
+				}
+			}
+			if exists {
+				out = append(out, []string{"public", seq, strings.TrimSuffix(seq, "_seq"), access, val, "false"})
+			}
+		}
+		return out, nil
 	case strings.HasPrefix(sql, "SELECT schemaname::text, sequencename::text FROM pg_sequences\nWHERE NOT has_sequence_privilege"):
 		return f.hidden, nil
 	case strings.HasPrefix(sql, "SELECT 'writes ' || "):
@@ -681,6 +734,24 @@ func TestOpenPostgresNeedsBothURLs(t *testing.T) {
 	}
 	if ds.(*pgSet).sub != "zoctl_orders" {
 		t.Fatal(ds.(*pgSet).sub)
+	}
+	d.BackEnv, d.BackFromEnv = "STANDBY_DB", "TARGET_REPL"
+	readOnlyFlags = nil
+	ro, err := OpenBack(Move{Datasets: []Dataset{d}}, Options{CheckOnly: true, Env: func(k string) string {
+		if _, ok := env[k]; !ok {
+			t.Fatal("read a standby or subscription credential for a check")
+		}
+		return env[k]
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if len(readOnlyFlags) != 2 || !readOnlyFlags[0] || !readOnlyFlags[1] {
+		t.Fatal("readiness opened a writer", readOnlyFlags)
+	}
+	if _, err := ro.Run(t.Context(), nil, Plan{Digest: "unused"}, "unused", RunOptions{Every: time.Second}); !errors.Is(err, ErrApproval) {
+		t.Fatal("check-only sync allowed to run", err)
 	}
 	env["TARGET_DB"] = env["SOURCE_DB"]
 	if _, err := openPostgres(d, Options{Env: func(k string) string { return env[k] }}); !errors.Is(err, ErrMove) {

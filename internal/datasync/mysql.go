@@ -772,6 +772,7 @@ func (s *mysqlSet) Check(ctx context.Context) (DatasetStatus, error) {
 	different := int64(0)
 	for _, t := range tables {
 		d, ok := byName[t.Name]
+		delete(byName, t.Name)
 		if !ok || !sameColumns(t, d) {
 			different++
 			if !slices.Contains(st.Findings, findingSchema) {
@@ -792,7 +793,26 @@ func (s *mysqlSet) Check(ctx context.Context) (DatasetStatus, error) {
 			different++
 		}
 	}
-	st.Extra = different
+	// A return must also prove that tables outside the original copy
+	// haven't appeared or changed since cutover. Save a deterministic
+	// fingerprint only, never names or row values, alongside bucket extras.
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var parts [][]byte
+	for _, name := range names {
+		sum, err := s.dst.Sum(ctx, byName[name])
+		if err != nil {
+			return st, err
+		}
+		parts = append(parts, []byte(name), []byte(strconv.FormatInt(sum.Rows, 10)), []byte(sum.Hash))
+	}
+	if len(parts) > 0 {
+		st.extras = transfer.Digest(parts...)
+	}
+	st.Extra = different + int64(len(names))
 	s.mu.Lock()
 	streamErr, applied, ran := s.err, s.applied, s.applied != (myPos{})
 	s.mu.Unlock()

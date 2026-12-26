@@ -11,12 +11,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -183,6 +185,14 @@ func (c *Cutover) check() error {
 // cutState is what the workspace keeps about a cutover: every record set
 // before and after, so switching back needs nothing from memory.
 type cutState struct {
+	Legacy   bool              `json:"legacy,omitempty"`
+	Owners   map[string]string `json:"owners,omitempty"`
+	Identity string            `json:"identity"`
+	// Each attempt has its own generation. A return approved for an older
+	// cutover must not tear down one made while that approval was pending.
+	Generation  string     `json:"generation"`
+	Original    dnsView    `json:"original"`
+	Findings    []string   `json:"findings,omitempty"`
 	Zone        string     `json:"zone"`
 	At          time.Time  `json:"at"`
 	ReturnUntil time.Time  `json:"return_until"`
@@ -204,6 +214,32 @@ type cutPair struct {
 	New *dns.RecordSet `json:"new,omitempty"`
 }
 
+// Exclude approval limits and the return window, which are decided afresh.
+// Dataset order matters because checkpoints are indexed by position.
+func (m Move) identity() string {
+	m.Limits = Limits{}
+	if m.Cutover != nil {
+		c := *m.Cutover
+		c.ReturnDays = 0
+		m.Cutover = &c
+	}
+	b, _ := json.Marshal(m)
+	return transfer.Digest([]byte("cutover-identity-v1"), b)
+}
+
+var ErrWorkspaceMove = errors.New("datasync: workspace belongs to another move or lacks its original move identity")
+
+func (s cutState) matches(m Move) bool {
+	return s.Generation != "" && s.Identity == m.identity() && m.Cutover != nil && m.Cutover.Zone == s.Zone
+}
+
+// CheckWorkspace verifies the saved cutover before opening standby keys.
+// Never silently adopt older, unbound records under the supplied move.
+func CheckWorkspace(w *transfer.Workspace, m Move) error {
+	_, err := WorkspaceMove(w, m)
+	return err
+}
+
 // CutOver reports whether w holds a cutover that hasn't been switched back.
 func CutOver(w *transfer.Workspace) (bool, error) {
 	var st cutState
@@ -222,24 +258,39 @@ func CutOver(w *transfer.Workspace) (bool, error) {
 // made and how long switching back is kept ready, or the return that undid
 // it. ok is false when no cutover finished here, or one is part way.
 func CutDone(w *transfer.Workspace) (p CutPlan, ok bool, err error) {
+	return cutDone(w, nil)
+}
+
+// CutDoneFor reads and checks the same snapshot before replaying a report.
+func CutDoneFor(w *transfer.Workspace, m Move) (CutPlan, bool, error) {
+	return cutDone(w, &m)
+}
+
+func cutDone(w *transfer.Workspace, m *Move) (CutPlan, bool, error) {
 	var st cutState
-	err = w.Load(cutoverState, &st)
+	err := w.Load(cutoverState, &st)
 	if errors.Is(err, fs.ErrNotExist) {
 		return CutPlan{}, false, nil
 	}
-	if err != nil || !st.Complete {
+	if err == nil && m != nil && !st.matches(*m) {
+		return CutPlan{}, false, ErrWorkspaceMove
+	}
+	if err != nil || !st.Complete || st.Returning != nil && st.Returned == nil {
 		return CutPlan{}, false, err
 	}
 	if st.Returned != nil {
-		return CutPlan{Back: true, At: *st.Returned}, true, nil
+		return CutPlan{Back: true, At: *st.Returned, Findings: st.Findings}, true, nil
 	}
-	return CutPlan{At: st.At, ReturnUntil: st.ReturnUntil}, true, nil
+	return CutPlan{At: st.At, ReturnUntil: st.ReturnUntil, Findings: st.Findings}, true, nil
 }
 
 // CutPlan is a cutover's or a return's plan: counts and finding codes, no
 // names.
 type CutPlan struct {
-	Back bool `json:"back"`
+	Data      []DatasetStatus `json:"-"`
+	Sequences int             `json:"sequences,omitempty"`
+	sequences string
+	Back      bool `json:"back"`
 	// Resume means this finishes a cutover that stopped part way.
 	Resume      bool      `json:"resume,omitempty"`
 	Change      int       `json:"change"`
@@ -258,8 +309,11 @@ type CutPlan struct {
 	// side's sequences and drops them again.
 	Standby int `json:"standby,omitempty"`
 
-	changes   []cutPair
-	positions []string
+	changes    []cutPair
+	positions  []string
+	before     dnsView
+	generation string
+	identity   string
 }
 
 // Cut runs one move's cutover or return.
@@ -380,6 +434,9 @@ func addFinding(p *CutPlan, code string, block bool) {
 // return, is planned and approved again.
 func setDigest(p *CutPlan, m Move) {
 	parts := [][]byte{[]byte("cutover-plan-v3"), []byte(rand.Text()), []byte(m.digest()), []byte(strconv.FormatBool(p.Back)), []byte(strconv.FormatBool(p.Resume)), []byte(strconv.Itoa(p.Standby))}
+	for _, d := range p.Data {
+		parts = append(parts, []byte(d.extras))
+	}
 	for _, ch := range p.changes {
 		for _, s := range []*dns.RecordSet{ch.Old, ch.New} {
 			if s == nil {
@@ -392,8 +449,56 @@ func setDigest(p *CutPlan, m Move) {
 			}
 		}
 	}
-	parts = append(parts, []byte(strings.Join(p.Findings, ",")))
+	view, _ := json.Marshal(p.before)
+	parts = append(parts, view, []byte(strings.Join(p.Findings, ",")), []byte(p.sequences), []byte(p.generation), []byte(p.identity))
 	p.Digest = transfer.Digest(parts...)
+}
+
+// Bind the list and values of owned sequences to the customer's approval.
+// Collect all updates before the first setval, which cannot be rolled back.
+func (c *Cut) sequencePlan(ctx context.Context, p *CutPlan, apply bool) error {
+	changes := make([][]sequenceUpdate, len(c.Sync.sets))
+	sets := make([]*pgSet, len(c.Sync.sets))
+	count := 0
+	for i, d := range c.Sync.sets {
+		if p.Back {
+			d = c.reverse(i)
+		}
+		set, ok := d.(*pgSet)
+		if !ok {
+			continue
+		}
+		updates, err := set.sequenceUpdates(ctx)
+		if err != nil {
+			if errors.Is(err, ErrSequence) {
+				addFinding(p, findingNoSequence, true)
+				if !apply {
+					return nil
+				}
+			}
+			return err
+		}
+		changes[i], sets[i] = updates, set
+		count += len(updates)
+	}
+	b, _ := json.Marshal(changes)
+	digest := transfer.Digest(b)
+	if !apply {
+		p.Sequences, p.sequences = count, digest
+		return nil
+	}
+	if digest != p.sequences {
+		addFinding(p, findingWritesGoingOn, true)
+		return ErrBlocked
+	}
+	for i, set := range sets {
+		if set != nil {
+			if _, err := set.setSequences(ctx, changes[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Plan reads the records and the data and writes nothing. A cutover is
@@ -405,31 +510,46 @@ func setDigest(p *CutPlan, m Move) {
 // process that died, leaves some records changed. The next plan finishes
 // it (Resume) with the changes still to make, and a return puts back the
 // ones that were made; either counts the rest as already there.
-func (c *Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPlan, error) {
+func (c Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPlan, error) {
 	m := c.Sync.move
-	p := CutPlan{Back: back}
+	p := CutPlan{Back: back, identity: m.identity()}
 	var saved cutState
 	err := w.Load(cutoverState, &saved)
 	switch {
 	case err == nil:
+		if !saved.matches(m) {
+			return p, ErrWorkspaceMove
+		}
+		p.generation = saved.Generation
 	case errors.Is(err, fs.ErrNotExist):
 		if back {
 			return p, ErrNoCutover
 		}
 		// A cutover died between making the way back and saving it.
-		// The slot holds the target's WAL; this cutover's makeBack drops
-		// it before making its own, and until then the plan says so. A
-		// plan writes nothing, so it doesn't drop it itself.
+		// An orphan slot retains WAL. No publication or slot may be
+		// dropped solely because it has the expected name.
 		if pendingBack(w) {
 			addFinding(&p, findingWayBackLeft, false)
 		}
 	default:
 		return p, err
 	}
+	if !back && err == nil && saved.Returned == nil && saved.Complete {
+		return p, ErrCutOver
+	}
+	if back && saved.Returned != nil {
+		return p, ErrNoCutover
+	}
+	current, readErr := c.snapshot(ctx)
+	if readErr != nil {
+		return p, readErr
+	}
+	p.before = current
+	c.Zone = current
+	if err == nil && saved.Returned == nil && !saved.unchanged(current) {
+		addFinding(&p, findingDNSChanged, true)
+	}
 	if !back && err == nil && saved.Returned == nil {
-		if saved.Complete {
-			return p, ErrCutOver
-		}
 		// Stopped part way. If a record isn't as the first plan found it,
 		// this plan finishes the cutover. If every one is, nothing
 		// happened yet and the plan is a first one, with every check.
@@ -447,9 +567,6 @@ func (c *Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPl
 				p.Resume = true
 			}
 		}
-	}
-	if back && saved.Returned != nil {
-		return p, ErrNoCutover
 	}
 
 	if p.Resume {
@@ -549,17 +666,18 @@ func (c *Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPl
 	// target to have the source's data, and a return for the old side to
 	// have whatever the target took since.
 	if back {
-		codes, err := c.behind(ctx, saved)
-		if err != nil {
+		if err := c.behind(ctx, saved, &p); err != nil {
 			return p, err
-		}
-		for _, code := range codes {
-			addFinding(&p, code, true)
 		}
 		if p.positions, err = c.backPositions(ctx); err != nil {
 			return p, err
 		}
 		p.Standby = c.ways()
+		if !p.Blocked {
+			if err := c.sequencePlan(ctx, &p, false); err != nil {
+				return p, err
+			}
+		}
 		setDigest(&p, m)
 		return p, nil
 	}
@@ -567,6 +685,7 @@ func (c *Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPl
 	if err != nil {
 		return p, err
 	}
+	p.Data = st.Datasets
 	if len(c.Sync.sets) > 0 && !st.Verified() {
 		addFinding(&p, findingNotCaughtUp, true)
 	}
@@ -588,6 +707,11 @@ func (c *Cut) Plan(ctx context.Context, w *transfer.Workspace, back bool) (CutPl
 	}
 	if p.positions, err = c.positions(ctx); err != nil {
 		return p, err
+	}
+	if !p.Blocked {
+		if err := c.sequencePlan(ctx, &p, false); err != nil {
+			return p, err
+		}
 	}
 	setDigest(&p, m)
 	return p, nil
@@ -760,7 +884,7 @@ func (c *Cut) stands(ctx context.Context, ch cutPair) (before, after bool, err e
 // transfer.ErrBusy while a sync runs there.
 func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, approved string) (CutPlan, error) {
 	m := c.Sync.move
-	if p.Digest == "" || subtle.ConstantTimeCompare([]byte(approved), []byte(p.Digest)) != 1 {
+	if c.Sync.checkOnly || p.identity != m.identity() || p.Digest == "" || subtle.ConstantTimeCompare([]byte(approved), []byte(p.Digest)) != 1 {
 		return p, ErrApproval
 	}
 	if p.Blocked {
@@ -777,19 +901,12 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 	if err := w.Spend(p.Digest); err != nil {
 		return p, err
 	}
-	for _, ch := range p.changes {
-		before, _, err := c.stands(ctx, ch)
-		if err != nil {
-			return p, err
-		}
-		if !before {
-			addFinding(&p, findingDNSChanged, true)
-			return p, dns.ErrChanged
-		}
+	if err := c.recheck(ctx, &p); err != nil {
+		return p, err
 	}
 
 	now := c.Sync.now().UTC()
-	state := cutState{Zone: m.Cutover.Zone, At: now}
+	var state cutState
 	if p.Back || p.Resume {
 		// The sequences were set before the first change and the target
 		// has used them since, so finishing a cutover never sets them
@@ -797,7 +914,7 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		if err := w.Load(cutoverState, &state); err != nil {
 			return p, err
 		}
-		if state.Returned != nil || state.Complete && p.Resume {
+		if !state.matches(m) || state.Generation != p.generation || state.Returned != nil || state.Complete && p.Resume {
 			return p, ErrApproval
 		}
 		if p.Resume {
@@ -806,6 +923,12 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		if p.Back {
 			// The target goes quiet and the old side has all of it, or
 			// DNS stays where it is.
+			for _, d := range c.Sync.sets {
+				if pg, ok := d.(*pgSet); ok && pg.twoWay {
+					pg.owner = state.Owners[pg.backName]
+					pg.madeSlot = pg.owner != ""
+				}
+			}
 			if err := c.settleBack(ctx, &p, state); err != nil {
 				return p, err
 			}
@@ -814,13 +937,19 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		// A plan made before another one cut over finds nothing left to
 		// change. It must not set the target's sequences back to the
 		// source's, or write a new way back over the one that stands.
+		state = cutState{Zone: m.Cutover.Zone, At: now, Identity: p.identity, Generation: rand.Text(), Original: p.before}
 		var was cutState
 		switch err := w.Load(cutoverState, &was); {
 		case errors.Is(err, fs.ErrNotExist):
+			if p.generation != "" {
+				return p, ErrApproval
+			}
 		case err != nil:
 			return p, err
 		case was.Complete && was.Returned == nil:
 			return p, ErrCutOver
+		case !was.matches(m) || was.Generation != p.generation:
+			return p, ErrWorkspaceMove
 		}
 		// With no data there's nothing for the source to finish writing
 		// and nothing to compare: DNS is all that changes.
@@ -847,20 +976,24 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 			addFinding(&p, findingNotCaughtUp, true)
 			return p, ErrBlocked
 		}
-		for _, d := range c.Sync.sets {
-			if s, ok := d.(interface {
-				Sequences(context.Context) (int, error)
-			}); ok {
-				if _, err := s.Sequences(ctx); err != nil {
-					return p, err
-				}
+		// An approval must not silently adopt a new or changed target-only
+		// table or object as a pre-existing exception to the return check.
+		for i, d := range st.Datasets {
+			if i >= len(p.Data) || d.extras != p.Data[i].extras {
+				addFinding(&p, findingNotCaughtUp, true)
+				return p, ErrBlocked
 			}
+		}
+		p.Data = st.Datasets
+		if err := c.sequencePlan(ctx, &p, true); err != nil {
+			return p, err
 		}
 		// The way back starts here, with both sides the same and before
 		// a name points at the target: the slot holds everything the
 		// target takes from now on. Said on disk first, so a process
 		// that dies before the state is saved leaves a mark of the slot.
 		if c.ways() > 0 {
+			state.Owners = map[string]string{}
 			if err := w.Save(backPending, wayBackMark{Pending: true}); err != nil {
 				return p, err
 			}
@@ -871,6 +1004,7 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 					c.dropBack(ctx, w, &p)
 					return p, err
 				}
+				state.Owners[set.backName] = set.owner
 			}
 		}
 		for _, d := range st.Datasets {
@@ -883,6 +1017,10 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		state.ReturnUntil = now.AddDate(0, 0, days)
 		state.Changes = p.changes
 		p.ReturnUntil = state.ReturnUntil
+		if err := c.recheck(ctx, &p); err != nil {
+			c.dropBack(ctx, w, &p)
+			return p, err
+		}
 		// The way back is on disk before the first record changes.
 		if err := w.Save(cutoverState, state); err != nil {
 			c.dropBack(ctx, w, &p)
@@ -892,13 +1030,21 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		// matters with no state, so failing to clear it is harmless.
 		if c.ways() > 0 {
 			_ = w.Save(backPending, wayBackMark{})
+			// A previous setup left a warning. This one confirmed the
+			// names were free and created every resource from scratch.
+			p.Findings = slices.DeleteFunc(slices.Clone(p.Findings), func(code string) bool { return code == findingWayBackLeft })
 		}
 	}
 
 	// A return that an earlier try left part way stays one whatever this
 	// try manages to put back.
 	returning := state.Returning != nil
-	if p.Back && !returning && len(p.changes) > 0 {
+	if p.Back {
+		if err := c.recheck(ctx, &p); err != nil {
+			return p, err
+		}
+	}
+	if p.Back && !returning {
 		// Said on disk before the first record goes back: from here a
 		// name may be the old side's, and a reverse sync would write
 		// the target's rows over what the old side takes.
@@ -941,6 +1087,14 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		}
 		return p, err
 	}
+	if !c.verifiedDNS(ctx, p.before.after(p.changes)) {
+		addFinding(&p, findingDNSChanged, true)
+		state.Findings = []string{findingDNSChanged}
+		if err := w.Save(cutoverState, state); err != nil {
+			return p, fmt.Errorf("%w: %w", ErrCutPartial, err)
+		}
+		return p, ErrCutPartial
+	}
 	if p.Back {
 		state.Returned = &now
 		p.At = now
@@ -954,17 +1108,11 @@ func (c *Cut) Apply(ctx context.Context, w *transfer.Workspace, p CutPlan, appro
 		// A cutover finished on a second run began at its first.
 		p.At = state.At
 	}
+	state.Findings = p.Findings
 	// Every record has changed by now, so a workspace that can't take the
 	// new state is a cutover left under way, not one that didn't happen.
 	if err := w.Save(cutoverState, state); err != nil {
 		return p, fmt.Errorf("%w: %w", ErrCutPartial, err)
-	}
-	for _, ch := range p.changes {
-		// The host took every change, so a read that fails here isn't a
-		// reason to call the cutover failed.
-		if _, after, err := c.stands(ctx, ch); err == nil && !after {
-			addFinding(&p, findingDNSChanged, false)
-		}
 	}
 	return p, nil
 }

@@ -110,6 +110,10 @@ func (f *fakeConsole) serve(w http.ResponseWriter, r *http.Request) {
 	case "GET /v1/cli/moves/" + moveA:
 		if authed() {
 			js(map[string]any{"id": moveA, "source": "aws", "target": "hetzner", "stage": "blocked", "freshness": "stale", "runner": "home runner",
+				"billing_event": "cutover", "billing_at": now, "recovery_stale": true,
+				"recovery": map[string]any{"kind": "return", "state": "blocked", "dns": "changed", "observed": now,
+					"datasets": []any{map[string]any{"kind": "postgres", "state": "behind", "reverse": true, "retained_bytes": 42, "verified_at": now.Add(-time.Hour)}}},
+				"drill":    map[string]any{"kind": "drill", "state": "verified", "observed": now, "files": 8, "bytes": 123},
 				"findings": []map[string]string{{"code": "not_portable", "text": "Something can't move as it is"}}})
 		}
 	case "POST /v1/cli/signout":
@@ -313,6 +317,22 @@ func TestMoveByPrefix(t *testing.T) {
 	}
 }
 
+func TestRecoveryDetails(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+	if code := h.run("move", moveA); code != 0 {
+		t.Fatal(code)
+	}
+	for _, want := range []string{"return blocked (stale)", "Retained WAL", "42 bytes", "Last verified", "Restore drill", "8 files", "Billing event", "cutover"} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Fatalf("missing %q: %s", want, h.out)
+		}
+	}
+	if code := h.run("move", "-json", moveA); code != 0 || !strings.Contains(h.out.String(), `"retained_bytes"`) {
+		t.Fatalf("JSON: %s", h.out)
+	}
+}
+
 func TestOpen(t *testing.T) {
 	h := newHarness(t)
 	if code := h.run("open"); code != 0 || h.opened[0] != "https://app.zoctl.com/" {
@@ -426,6 +446,11 @@ func TestMoveCommands(t *testing.T) {
 	h := newHarness(t)
 	if code := h.run("help"); code != 0 || !strings.Contains(h.out.String(), "zoctl sync -move") || !strings.Contains(h.out.String(), "zoctl cutover -move") || !strings.Contains(h.out.String(), "zoctl runner pair") {
 		t.Fatalf("help %d:\n%s", code, h.out)
+	}
+	for _, name := range []string{"validate", "drill", "recovery"} {
+		if code := h.run(name); code != 1 {
+			t.Fatalf("%s without arguments exited %d", name, code)
+		}
 	}
 	if code := h.run("sync"); code != 1 || !strings.Contains(h.err.String(), "was refused") {
 		t.Fatalf("sync with no move: %d %s", code, h.err)

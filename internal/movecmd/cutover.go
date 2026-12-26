@@ -21,6 +21,9 @@ import (
 var cutoverSleep func(context.Context, time.Duration) error
 
 func printCutPlan(out io.Writer, p datasync.CutPlan) {
+	if p.Sequences > 0 {
+		fmt.Fprintf(out, "  %d sequences owned by published columns will be set\n", p.Sequences)
+	}
 	if p.Back {
 		fmt.Fprintf(out, "switching back: %d DNS record sets go back to what they were before the cutover", p.Change)
 		if !p.ReturnUntil.IsZero() {
@@ -28,9 +31,14 @@ func printCutPlan(out io.Writer, p datasync.CutPlan) {
 		}
 		fmt.Fprintln(out)
 		if p.Standby > 0 {
-			fmt.Fprintf(out, "  the way back: %d databases' sequences on the old side are set to the target's, then the target's slot and publication are dropped\n", p.Standby)
+			fmt.Fprintf(out, "  %d databases have reverse replication. Only slots and publications owned by this cutover can be removed automatically\n", p.Standby)
 		}
 	} else {
+		for i, d := range p.Data {
+			if d.Verified && d.Extra > 0 {
+				fmt.Fprintf(out, "  Dataset %d (%s) has %d target-only entries. Approval keeps these as the baseline for a return.\n", i+1, d.Kind, d.Extra)
+			}
+		}
 		fmt.Fprintf(out, "cutover: %d DNS record sets change (%d new), %d already point at the target\n", p.Change, p.Created, p.Already)
 		if p.Standby > 0 && !p.Resume {
 			fmt.Fprintf(out, "  the way back: %d databases get a publication and a slot on the target before DNS changes\n", p.Standby)
@@ -67,6 +75,8 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 	flags.SetOutput(io.Discard)
 	file := flags.String("move", "", "move file")
 	dir := flags.String("workspace", "", "the sync's private directory")
+	only := flags.Bool("check", false, "check return readiness without writes")
+	adopt := flags.Bool("adopt", false, "bind a legacy workspace to its original move locally")
 	back := flags.Bool("back", false, "switch DNS back to the source")
 	settle := flags.Duration("settle", time.Minute, "how long the source must stay quiet first")
 	report := flags.Bool("report", false, "send status to the console the workspace is paired with")
@@ -77,7 +87,7 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if m.Cutover == nil || *report && m.ID == "" {
+	if *only && !*back || m.Cutover == nil || *report && m.ID == "" {
 		return errConfig
 	}
 	w, err := transfer.OpenWorkspace(*dir)
@@ -85,6 +95,43 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 		return err
 	}
 	defer w.Close()
+	if *adopt {
+		if *report || *back || *only {
+			return errConfig
+		}
+		p, err := datasync.PlanAdoption(w, m)
+		if err != nil {
+			fmt.Fprintln(out, "cannot reconcile this record. Adoption requires an older unbound cutover with the same zone, DNS changes and dataset count")
+			return err
+		}
+		fmt.Fprintf(out, "local adoption only. %d datasets and %d saved DNS changes. No cloud calls. A backup will be kept in cutover-before-adoption.json.\n", len(m.Datasets), p.Changes)
+		fmt.Fprintln(out, "The older format cannot prove dataset identities or the console move ID. Confirm this exact original move file and dataset order against your own records before continuing. An incorrect binding can allow a later reverse sync or return to write to the wrong database.")
+		fmt.Fprintln(out, "Existing replication slots and publications remain for manual cleanup. Type the digest below to confirm this is the original file.")
+		fmt.Fprintln(out, p.Digest)
+		approved, err := readApproval(in)
+		if err != nil {
+			return errConfig
+		}
+		if err = p.Apply(w, approved); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "workspace adopted locally. Check return readiness before changing traffic")
+		return nil
+	}
+	m, err = datasync.WorkspaceMove(w, m)
+	if err != nil {
+		fmt.Fprintln(out, "cannot verify the original move for this workspace. Keep its files intact and use the original move file. For an older unbound cutover only, review cutover -adopt")
+		return err
+	}
+	if *back {
+		if cut, err := datasync.CutOver(w); err != nil {
+			return err
+		} else if !cut {
+			if done, ok, err := datasync.CutDoneFor(w, m); err != nil || !*report || !ok || !done.Back {
+				return datasync.ErrNoCutover
+			}
+		}
+	}
 	// Switching back reads each dataset the other way round too, and a
 	// database with a way back has its old side's sequences set, so only
 	// then are the STANDBY_ names read.
@@ -92,7 +139,11 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 	if *back {
 		open = datasync.OpenReturn
 	}
-	c, err := open(m, datasync.Options{Env: moveEnv(m, *back), Client: syncClient()}, *settle)
+	keys := noStandbyKeys
+	if *back && !*only {
+		keys = returnStandby
+	}
+	c, err := open(m, datasync.Options{Env: moveEnv(m, keys), CheckOnly: *only, Client: syncClient()}, *settle)
 	if err != nil {
 		return err
 	}
@@ -100,6 +151,9 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 	defer c.Close()
 	ctx, stop := interruptContext()
 	defer stop()
+	if *only {
+		return checkReturn(ctx, w, m, c, *report, out)
+	}
 	send := func(string, datasync.CutPlan) {}
 	if *report {
 		paired, err := runner.Load(w)
@@ -122,11 +176,14 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 		// been down when it was, and a move's 30 days there start with
 		// this report, so it's sent again from what the workspace holds.
 		if *report && (!*back && errors.Is(err, datasync.ErrCutOver) || *back && errors.Is(err, datasync.ErrNoCutover)) {
-			if done, ok, derr := datasync.CutDone(w); derr == nil && ok && done.Back == *back {
+			if done, ok, derr := datasync.CutDoneFor(w, m); derr == nil && ok && done.Back == *back {
 				fmt.Fprintln(out, "already done; sending its status to the console again")
 				stage := "verified"
 				if done.Back {
 					stage = "paused"
+				}
+				for _, f := range done.Findings {
+					fmt.Fprintf(out, "  finding: %s\n", f)
 				}
 				send(stage, done)
 			}
@@ -168,15 +225,18 @@ func cutover(args []string, out io.Writer, in io.Reader) error {
 	}
 	send("running", p)
 	done, err := c.Apply(ctx, w, p, approved)
-	if err != nil {
-		for _, f := range done.Findings {
-			fmt.Fprintf(out, "  finding: %s\n", f)
+	for _, f := range done.Findings {
+		fmt.Fprintf(out, "  finding: %s\n", f)
+		if f == "return_slot_left" {
+			fmt.Fprintln(out, "  cleanup is incomplete. Check the standby subscription and WAL retention on the target")
 		}
+	}
+	if err != nil {
 		switch {
 		case errors.Is(err, transfer.ErrBusy):
 			fmt.Fprintln(out, "a sync is using this workspace; stop it, then plan again. Nothing changed and the approval isn't spent")
 		case errors.Is(err, datasync.ErrCutPartial):
-			fmt.Fprintln(out, "stopped part way: some records changed and could not be put back, so DNS points at both sides")
+			fmt.Fprintln(out, "stopped part way: DNS changes could not be fully verified. Check both sides before proceeding")
 			if *back {
 				fmt.Fprintln(out, "run zoctl cutover -back again to finish switching back")
 			} else {

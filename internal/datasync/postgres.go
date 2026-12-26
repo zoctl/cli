@@ -8,9 +8,9 @@ package datasync
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -61,10 +61,8 @@ AND NOT EXISTS (SELECT 1 FROM pg_stat_subscription w WHERE w.subid = s.subid AND
 // started, which it doesn't, and the database's name.
 const whichDatabase = "SELECT system_identifier::text || ' ' || pg_postmaster_start_time()::text || ' ' || current_database() FROM pg_control_system()"
 
-// ErrSequence means the target has a sequence whose value on the source
-// the source's role may not read. A cutover that left it where it is would
-// hand out numbers the copied rows already have.
-var ErrSequence = errors.New("datasync: the source's role can't read a sequence the target has")
+// ErrSequence means ownership or the current value cannot be established.
+var ErrSequence = errors.New("datasync: verify sequence access and matching ownership on published columns")
 
 // hiddenSequences lists the source's sequences its role may not read.
 // pg_sequences shows those with no value, like one never used.
@@ -75,6 +73,7 @@ WHERE NOT has_sequence_privilege(quote_ident(schemaname) || '.' || quote_ident(s
 // column as text, so each query casts what it selects.
 type db interface {
 	Rows(ctx context.Context, sql string, args ...any) ([][]string, error)
+	contents(context.Context, []table) (string, error)
 	Close()
 }
 
@@ -137,6 +136,62 @@ var connect = func(ctx context.Context, url string, readOnly bool) (targetDB, er
 }
 
 type pgxDB struct{ c *pgx.Conn }
+
+// contents is a return-only check when there was no reverse replication
+// slot to witness writes on the target. Compare whole rows, including
+// duplicate rows, in a repeatable read snapshot on each side. The database
+// sorts fixed-size row digests; no row contents or digest persist locally.
+func (p pgxDB) contents(ctx context.Context, tables []table) (string, error) {
+	tx, err := p.c.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", ErrPostgres
+	}
+	defer tx.Rollback(ctx)
+	// Refuse filtered reads and normalize session-dependent output.
+	for _, sql := range []string{"SET LOCAL row_security = off", "SET LOCAL TIME ZONE 'UTC'", "SET LOCAL DateStyle = 'ISO, YMD'", "SET LOCAL extra_float_digits = 3"} {
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			return "", ErrPostgres
+		}
+	}
+	var parts [][]byte
+	for _, t := range tables {
+		// Binary records distinguish SQL NULL from a JSON null and preserve
+		// array dimensions. If a type has no binary output, refuse the return.
+		rows, err := tx.Query(ctx, "SELECT pg_catalog.sha256(pg_catalog.record_send(z.*)) FROM "+t.ident()+" AS z ORDER BY 1")
+		if err != nil {
+			return "", ErrPostgres
+		}
+		h := sha256.New()
+		for rows.Next() {
+			var sum []byte
+			if rows.Scan(&sum) != nil || len(sum) != sha256.Size {
+				rows.Close()
+				return "", ErrPostgres
+			}
+			h.Write(sum)
+		}
+		if rows.Err() != nil {
+			return "", ErrPostgres
+		}
+		parts = append(parts, []byte(t.ident()), h.Sum(nil))
+	}
+	if tx.Commit(ctx) != nil {
+		return "", ErrPostgres
+	}
+	return transfer.Digest(parts...), nil
+}
+
+func (p *pgSet) sameRows(ctx context.Context) (bool, error) {
+	if len(p.tables) == 0 {
+		return false, nil
+	}
+	a, err := p.src.contents(ctx, p.tables)
+	if err != nil {
+		return false, err
+	}
+	b, err := p.dst.contents(ctx, p.tables)
+	return a != "" && a == b, err
+}
 
 func (p pgxDB) Rows(ctx context.Context, sql string, args ...any) ([][]string, error) {
 	rows, err := p.c.Query(ctx, sql, args...)
@@ -205,6 +260,8 @@ type pgSet struct {
 	// subscription the other direction keeps on the side this one reads.
 	twoWay   bool
 	backName string
+	owner    string // identity of the publication we created on the target
+	madeSlot bool
 	peer     string
 	// back is the way back itself: src is the target, dst the old side.
 	back bool
@@ -231,7 +288,7 @@ func openPostgres(d Dataset, o Options) (dataset, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst, err := connect(ctx, to, false)
+	dst, err := connect(ctx, to, o.CheckOnly)
 	if err != nil {
 		src.Close()
 		return nil, err
@@ -241,9 +298,9 @@ func openPostgres(d Dataset, o Options) (dataset, error) {
 		publication: d.Publication, slot: d.Slot, copySchema: d.CopySchema,
 		sub: subName(d),
 	}
-	set.redial = func(ctx context.Context) (targetDB, error) { return connect(ctx, to, false) }
+	set.redial = func(ctx context.Context) (targetDB, error) { return connect(ctx, to, o.CheckOnly) }
 	if d.BackEnv != "" {
-		set.twoWay, set.backName, set.peer = true, backName(d), backName(d)
+		set.twoWay, set.backName, set.peer = true, backName(d, o.namespace), backName(d, o.namespace)
 	}
 	return set, nil
 }
@@ -251,14 +308,27 @@ func openPostgres(d Dataset, o Options) (dataset, error) {
 // subName is the subscription a dataset's sync keeps on the target, and
 // backName the publication and slot its way back keeps there and the
 // subscription it keeps on the old side.
-func subName(d Dataset) string  { return "zoctl_" + strings.ReplaceAll(d.Name, "-", "_") }
-func backName(d Dataset) string { return "zoctl_back_" + strings.ReplaceAll(d.Name, "-", "_") }
+func subName(d Dataset) string { return "zoctl_" + strings.ReplaceAll(d.Name, "-", "_") }
+func backName(d Dataset, namespace string) string {
+	if namespace == "" {
+		return "zoctl_back_" + strings.ReplaceAll(d.Name, "-", "_")
+	}
+	return "zoctl_back_" + strings.ReplaceAll(d.Name, "-", "_") + "_" + transfer.Digest([]byte(namespace), []byte(d.Name))[:16]
+}
 
 // openPostgresBack opens a database's way back: the target is read, with
 // every transaction read-only, and the old side is the one written, by the
 // URL in the dataset's STANDBY_ name.
 func openPostgresBack(d Dataset, o Options) (dataset, error) {
-	target, old, reach := o.Env(d.ToEnv), o.Env(d.BackEnv), o.Env(d.BackFromEnv)
+	target := o.Env(d.ToEnv)
+	var old, reach string
+	if o.CheckOnly {
+		// Neither a writer on the old side nor a subscription login is
+		// needed to compare the existing copies.
+		old, reach = o.Env(d.FromEnv), target
+	} else {
+		old, reach = o.Env(d.BackEnv), o.Env(d.BackFromEnv)
+	}
 	if target == "" || old == "" || reach == "" || target == old || reach == old {
 		return nil, ErrMove
 	}
@@ -272,16 +342,16 @@ func openPostgresBack(d Dataset, o Options) (dataset, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst, err := connect(ctx, old, false)
+	dst, err := connect(ctx, old, o.CheckOnly)
 	if err != nil {
 		src.Close()
 		return nil, err
 	}
 	return &pgSet{
 		src: readOnly{src}, dst: dst, sourceURL: reach,
-		publication: backName(d), slot: backName(d), sub: backName(d),
-		twoWay: true, back: true, backName: backName(d), peer: subName(d),
-		redial: func(ctx context.Context) (targetDB, error) { return connect(ctx, old, false) },
+		publication: backName(d, o.namespace), slot: backName(d, o.namespace), sub: backName(d, o.namespace),
+		twoWay: true, back: true, backName: backName(d, o.namespace), peer: subName(d),
+		redial: func(ctx context.Context) (targetDB, error) { return connect(ctx, old, o.CheckOnly) },
 	}, nil
 }
 
@@ -392,7 +462,7 @@ AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indispri
 		// A subscription of this name that reads another slot or another
 		// publication isn't this move's, and enabling it would stream
 		// something else into the target.
-		ours, _, err := one(p.dst.Rows(ctx, "SELECT (coalesce(subslotname::text, '') = $2 AND subpublications::text[] = ARRAY[$3]::text[])::text FROM pg_subscription WHERE subname = $1 AND "+thisDatabase, p.sub, p.slot, p.publication))
+		ours, _, err := p.ourSubscription(ctx)
 		if err != nil {
 			return plan, err
 		}
@@ -516,6 +586,9 @@ func (p *pgSet) Start(ctx context.Context, plan DatasetPlan, _ *transfer.Budget)
 	state, _ := plan.work.(string)
 	sub := pgx.Identifier{p.sub}.Sanitize()
 	if strings.HasPrefix(state, "resume:") {
+		if ours, _, err := p.ourSubscription(ctx); err != nil || ours != "true" {
+			return st, ErrPostgres
+		}
 		if p.twoWay {
 			// A subscription made before the move file had a way back
 			// would send round what the other direction brought.
@@ -581,12 +654,47 @@ func (p *pgSet) loopFree(ctx context.Context) (bool, error) {
 	return others == "0", nil
 }
 
-// backReady reads whether the target can hold a way back: logical WAL, a
-// slot to spare or the way back's own from an earlier cutover, and both
-// directions able to share the database.
+const publicationID = `SELECT oid::text || '/' || xmin::text FROM pg_publication WHERE pubname=$1`
+const slotInfo = "SELECT plugin::text, slot_type::text, (database = current_database())::text FROM pg_replication_slots WHERE slot_name = $1"
+
+func (p *pgSet) ourSubscription(ctx context.Context) (string, bool, error) {
+	return one(p.dst.Rows(ctx, "SELECT (coalesce(subslotname::text, '') = $2 AND subpublications::text[] = ARRAY[$3]::text[])::text FROM pg_subscription WHERE subname = $1 AND "+thisDatabase, p.sub, p.slot, p.publication))
+}
+
+// The old side must still be reading this cutover's publication. A
+// matching name alone cannot prove that a recreated publication is ours.
+func (p *pgSet) returnPath(ctx context.Context, saved cutState) bool {
+	owner, exists, err := one(p.src.Rows(ctx, publicationID, p.publication))
+	if err != nil || !exists || owner == "" || !saved.Legacy && owner != saved.Owners[p.publication] {
+		return false
+	}
+	slots, err := p.src.Rows(ctx, slotInfo, p.slot)
+	if err != nil || len(slots) != 1 || !slices.Equal(slots[0], []string{"pgoutput", "logical", "true"}) {
+		return false
+	}
+	ours, exists, err := p.ourSubscription(ctx)
+	return err == nil && (!exists || ours == "true")
+}
+
+// A slot can belong to another database in the cluster. Even seemingly
+// compatible objects must not be replaced based on their names.
+func (p *pgSet) available(ctx context.Context) (bool, error) {
+	_, exists, err := one(p.dst.Rows(ctx, publicationID, p.backName))
+	if err != nil || exists {
+		return false, err
+	}
+	slots, err := p.dst.Rows(ctx, slotInfo, p.backName)
+	return err == nil && len(slots) == 0, err
+}
+
+// backReady requires logical WAL, unoccupied names, a free slot and
+// compatible subscriptions on both sides.
 func (p *pgSet) backReady(ctx context.Context) (bool, error) {
 	if !p.twoWay || p.back {
 		return false, nil
+	}
+	if ok, err := p.available(ctx); err != nil || !ok {
+		return false, err
 	}
 	wal, _, err := one(p.dst.Rows(ctx, "SELECT current_setting('wal_level')"))
 	if err != nil {
@@ -610,19 +718,18 @@ func (p *pgSet) backReady(ctx context.Context) (bool, error) {
 
 // makeBack makes the way back on the target as a cutover's last step
 // before DNS: a publication of the tables the move publishes and a slot,
-// which from that moment holds every change the target takes. The two
-// sides hold the same rows then, so one left by an earlier cutover has
-// nothing the old side lacks and is made again. The publication comes
-// first: a slot older than its publication can't be read.
+// which from that moment holds every change the target takes. The
+// publication comes first: a slot older than its publication can't be read.
 func (p *pgSet) makeBack(ctx context.Context) error {
+	p.owner, p.madeSlot = "", false
 	if err := p.loadTables(ctx); err != nil {
 		return err
 	}
 	if len(p.tables) == 0 {
 		return ErrPostgres
 	}
-	if err := p.endBack(ctx); err != nil {
-		return err
+	if ok, err := p.available(ctx); err != nil || !ok {
+		return ErrPostgres
 	}
 	var names []string
 	for _, t := range p.tables {
@@ -631,14 +738,27 @@ func (p *pgSet) makeBack(ctx context.Context) error {
 	if err := p.dst.Exec(ctx, "CREATE PUBLICATION "+pgx.Identifier{p.backName}.Sanitize()+" FOR TABLE "+strings.Join(names, ", ")); err != nil {
 		return err
 	}
-	_, _, err := one(p.dst.Rows(ctx, "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')", p.backName))
-	return err
+	owner, exists, err := one(p.dst.Rows(ctx, publicationID, p.backName))
+	if err != nil || !exists || owner == "" {
+		return ErrPostgres
+	}
+	p.owner = owner
+	_, made, err := one(p.dst.Rows(ctx, "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput')", p.backName))
+	if err != nil || !made {
+		return ErrPostgres
+	}
+	p.madeSlot = true
+	return nil
 }
 
 // endBack drops the way back's slot and publication from the target, so
 // the slot stops holding the target's WAL. A return ends with it, and the
 // next cutover makes them again.
 func (p *pgSet) endBack(ctx context.Context) error {
+	owner, _, err := one(p.dst.Rows(ctx, publicationID, p.backName))
+	if err != nil || p.owner == "" || owner != p.owner {
+		return ErrPostgres
+	}
 	active, exists, err := one(p.dst.Rows(ctx, "SELECT active::text FROM pg_replication_slots WHERE slot_name = $1", p.backName))
 	if err != nil {
 		return err
@@ -654,11 +774,21 @@ func (p *pgSet) endBack(ctx context.Context) error {
 		}
 	}
 	if exists {
-		if _, _, err := one(p.dst.Rows(ctx, "SELECT pg_drop_replication_slot($1)::text", p.backName)); err != nil {
-			return err
+		if !p.madeSlot || active != "false" {
+			return ErrPostgres
+		}
+		_, dropped, err := one(p.dst.Rows(ctx, `SELECT pg_drop_replication_slot(slot_name)::text FROM pg_replication_slots
+ WHERE slot_name=$1 AND database=current_database() AND plugin='pgoutput' AND slot_type='logical' AND NOT active
+ AND EXISTS(SELECT 1 FROM pg_publication WHERE pubname=$1 AND oid::text || '/' || xmin::text=$2)`, p.backName, p.owner))
+		if err != nil || !dropped {
+			return ErrPostgres
 		}
 	}
-	return p.dst.Exec(ctx, "DROP PUBLICATION IF EXISTS "+pgx.Identifier{p.backName}.Sanitize())
+	if err := p.dst.Exec(ctx, "DROP PUBLICATION IF EXISTS "+pgx.Identifier{p.backName}.Sanitize()); err != nil {
+		return err
+	}
+	p.owner, p.madeSlot = "", false
+	return nil
 }
 
 // progress reads replication progress: tables ready, the slot's lag in
@@ -716,6 +846,13 @@ JOIN pg_namespace n ON n.oid = c.relnamespace WHERE s.subname = $1 AND s.`+thisD
 		return st, nil
 	}
 	st.LagBytes, _ = strconv.ParseInt(slot[0][0], 10, 64)
+	if exact && p.back {
+		if raw, ok, err := one(p.src.Rows(ctx, "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint::text FROM pg_replication_slots WHERE slot_name=$1 AND restart_lsn IS NOT NULL", p.slot)); ok && err == nil {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+				st.RetainedBytes = &n
+			}
+		}
+	}
 	if st.LagBytes > 0 && exact && p.nothingPending(ctx, slot[0][1] == "true") {
 		st.LagBytes = 0
 	}
@@ -802,9 +939,12 @@ func (p *pgSet) Stop(ctx context.Context) error {
 }
 
 func (p *pgSet) stop(ctx context.Context) error {
-	_, exists, err := one(p.dst.Rows(ctx, "SELECT subname::text FROM pg_subscription WHERE subname = $1 AND "+thisDatabase, p.sub))
+	ours, exists, err := p.ourSubscription(ctx)
 	if err != nil || !exists {
 		return err
+	}
+	if ours != "true" {
+		return ErrPostgres
 	}
 	return p.dst.Exec(ctx, "ALTER SUBSCRIPTION "+pgx.Identifier{p.sub}.Sanitize()+" DISABLE")
 }
@@ -890,49 +1030,128 @@ func (p *pgSet) Position(ctx context.Context) (string, error) {
 	return pos, err
 }
 
-// Sequences sets each target sequence the source also has to the source's
-// value. Sequences don't replicate, so a cutover runs this once the
-// source's writes have stopped. It returns how many it set.
-func (p *pgSet) Sequences(ctx context.Context) (int, error) {
-	hidden, err := p.src.Rows(ctx, hiddenSequences)
-	if err != nil {
-		return 0, err
+// A default referencing a sequence owned elsewhere (or nowhere) cannot
+// be synchronized safely without the operator resolving that dependency.
+const ambiguousSequence = `SELECT EXISTS(
+ SELECT 1 FROM pg_attrdef a
+ JOIN pg_depend dep ON dep.classid='pg_attrdef'::regclass AND dep.objid=a.oid
+ JOIN pg_class seq ON dep.refclassid='pg_class'::regclass AND dep.refobjid=seq.oid AND seq.relkind='S'
+ WHERE a.adrelid=to_regclass($1) AND NOT EXISTS(
+  SELECT 1 FROM pg_depend owner WHERE owner.classid='pg_class'::regclass
+   AND owner.objid=seq.oid AND owner.deptype IN ('a','i')
+   AND owner.refclassid='pg_class'::regclass AND owner.refobjid=a.adrelid AND owner.refobjsubid=a.adnum))::text`
+
+// A sequence may only be moved with the published column that owns it.
+// The other side must have the same ownership and no other column sharing
+// its default. Never set a sequence just because the names match.
+const sequenceOwners = `SELECT n.nspname::text,c.relname::text,a.attname::text,
+ has_sequence_privilege(c.oid,'SELECT, USAGE')::text,coalesce(s.last_value::text,''),
+ EXISTS(SELECT 1 FROM pg_depend other JOIN pg_attrdef def ON def.oid=other.objid
+   WHERE other.refclassid='pg_class'::regclass AND other.refobjid=c.oid
+    AND other.classid='pg_attrdef'::regclass
+    AND (def.adrelid<>d.refobjid OR def.adnum<>d.refobjsubid))::text
+ FROM pg_depend d JOIN pg_class c ON c.oid=d.objid
+ JOIN pg_namespace n ON n.oid=c.relnamespace
+ JOIN pg_sequences s ON s.schemaname=n.nspname AND s.sequencename=c.relname
+ JOIN pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid
+ WHERE d.classid='pg_class'::regclass AND d.refclassid='pg_class'::regclass
+ AND d.refobjid=to_regclass($1) AND d.deptype IN ('a','i') AND c.relkind='S'
+ AND ($2::text='' OR EXISTS(
+  SELECT 1 FROM pg_publication_tables pt
+  WHERE pt.pubname=$2 AND pt.schemaname=n.nspname AND pt.tablename=$3
+   AND (to_jsonb(pt)->'attnames' IS NULL OR (to_jsonb(pt)->'attnames') ? a.attname::text)))
+ ORDER BY 1,2`
+
+type sequenceUpdate struct {
+	Table, Column, Sequence string
+	Value                   int64
+}
+
+func (p *pgSet) sequenceUpdates(ctx context.Context) ([]sequenceUpdate, error) {
+	if err := p.loadTables(ctx); err != nil {
+		return nil, err
 	}
-	for _, r := range hidden {
-		if len(r) != 2 {
-			return 0, ErrPostgres
+	var updates []sequenceUpdate
+	for _, t := range p.tables {
+		for _, side := range []db{p.src, p.dst} {
+			conflict, _, err := one(side.Rows(ctx, ambiguousSequence, t.ident()))
+			if err != nil {
+				return nil, err
+			}
+			if conflict != "false" {
+				return nil, ErrSequence
+			}
 		}
-		reg, _, err := one(p.dst.Rows(ctx, "SELECT coalesce(to_regclass($1)::text, '')", pgx.Identifier{r[0], r[1]}.Sanitize()))
+		src, err := p.src.Rows(ctx, sequenceOwners, t.ident(), p.publication, t.name)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		if reg != "" {
-			return 0, ErrSequence
-		}
-	}
-	rows, err := p.src.Rows(ctx, "SELECT schemaname::text, sequencename::text, last_value::text FROM pg_sequences WHERE last_value IS NOT NULL ORDER BY 1, 2")
-	if err != nil {
-		return 0, err
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i][0]+"."+rows[i][1] < rows[j][0]+"."+rows[j][1] })
-	n := 0
-	for _, r := range rows {
-		v, err := strconv.ParseInt(r[2], 10, 64)
-		if err != nil {
-			return n, ErrPostgres
-		}
-		seq := pgx.Identifier{r[0], r[1]}.Sanitize()
-		reg, _, err := one(p.dst.Rows(ctx, "SELECT coalesce(to_regclass($1)::text, '')", seq))
-		if err != nil {
-			return n, err
-		}
-		if reg == "" {
+		if len(src) == 0 {
 			continue
 		}
-		if _, _, err := one(p.dst.Rows(ctx, "SELECT setval($1::regclass, $2)::text", seq, v)); err != nil {
-			return n, err
+		dst, err := p.dst.Rows(ctx, sequenceOwners, t.ident(), "", t.name)
+		if err != nil {
+			return nil, err
 		}
-		n++
+		for _, s := range src {
+			if len(s) != 6 {
+				return nil, ErrPostgres
+			}
+			name := pgx.Identifier{s[0], s[1]}.Sanitize()
+			match := false
+			for _, d := range dst {
+				if len(d) != 6 {
+					return nil, ErrPostgres
+				}
+				if d[2] != s[2] {
+					continue
+				}
+				if d[0] != s[0] || d[1] != s[1] || d[5] != "false" || s[5] != "false" || match {
+					return nil, ErrSequence
+				}
+				match = true
+			}
+			if !match {
+				// A same-name target outside this table is a conflict.
+				reg, _, err := one(p.dst.Rows(ctx, "SELECT coalesce(to_regclass($1)::text, '')", name))
+				if err != nil {
+					return nil, err
+				}
+				if reg != "" {
+					return nil, ErrSequence
+				}
+				continue
+			}
+			if s[3] != "true" {
+				return nil, ErrSequence
+			}
+			if s[4] == "" {
+				continue
+			}
+			value, err := strconv.ParseInt(s[4], 10, 64)
+			if err != nil {
+				return nil, ErrPostgres
+			}
+			updates = append(updates, sequenceUpdate{t.ident(), s[2], name, value})
+		}
 	}
-	return n, nil
+	return updates, nil
+}
+
+// Sequences sets only the sequences the publication owns.
+func (p *pgSet) Sequences(ctx context.Context) (int, error) {
+	updates, err := p.sequenceUpdates(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return p.setSequences(ctx, updates)
+}
+
+func (p *pgSet) setSequences(ctx context.Context, updates []sequenceUpdate) (int, error) {
+	for i, u := range updates {
+		if _, _, err := one(p.dst.Rows(ctx, "SELECT setval($1::regclass, $2)::text", u.Sequence, u.Value)); err != nil {
+			return i, err
+		}
+	}
+	return len(updates), nil
 }

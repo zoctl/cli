@@ -122,6 +122,37 @@ func TestCutoverCommandWithNoData(t *testing.T) {
 	}
 }
 
+func TestAdoptionIsLocalAndExplicit(t *testing.T) {
+	dir := t.TempDir()
+	move, ws := filepath.Join(dir, "move.json"), filepath.Join(dir, "ws")
+	if err := os.WriteFile(move, []byte(`{"version":1,"source":"vercel","target":"azure","datasets":[],
+ "cutover":{"zone":"cloudflare://0123456789abcdef0123456789abcdef","credentials":"DNS",
+ "records":[{"name":"app.shop.example.test.","type":"CNAME","ttl":60,"values":["app-web.azurewebsites.example.test."]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "cutover.json"), []byte(`{"zone":"cloudflare://0123456789abcdef0123456789abcdef","at":"2026-05-03T00:00:00Z","return_until":"2026-06-02T00:00:00Z","changes":[],"complete":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := syncClient
+	syncClient = func() *http.Client { t.Fatal("adoption opened a client"); return nil }
+	t.Cleanup(func() { syncClient = previous })
+	args := []string{"-move", move, "-workspace", ws, "-adopt"}
+	var out bytes.Buffer
+	if err := cutover(args, &out, strings.NewReader("\n")); err == nil || !strings.Contains(out.String(), "cannot prove dataset identities") {
+		t.Fatalf("missing confirmation or warning: %v %s", err, out.String())
+	}
+	out.Reset()
+	if err := cutover(args, &out, typeBack(&out)); err != nil || !strings.Contains(out.String(), "adopted locally") {
+		t.Fatalf("adopt: %v %s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(ws, "cutover-before-adoption.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCutoverCommand(t *testing.T) {
 	zone := &cfZone{
 		withConsole: &withConsole{s3Hosts: &s3Hosts{

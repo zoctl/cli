@@ -86,12 +86,13 @@ func (p Plan) Blocked() bool {
 
 // DatasetStatus is one dataset's progress: counts, never names.
 type DatasetStatus struct {
-	Kind    string `json:"kind"`
-	Copied  int64  `json:"copied"`
-	Bytes   int64  `json:"bytes"`
-	Failed  int64  `json:"failed"`
-	Pending int64  `json:"pending"`
-	Extra   int64  `json:"extra"`
+	RetainedBytes *int64 `json:"retained_bytes,omitempty"`
+	Kind          string `json:"kind"`
+	Copied        int64  `json:"copied"`
+	Bytes         int64  `json:"bytes"`
+	Failed        int64  `json:"failed"`
+	Pending       int64  `json:"pending"`
+	Extra         int64  `json:"extra"`
 	// LagSeconds is how far a replicated database is behind its source.
 	LagBytes   int64    `json:"lag_bytes"`
 	LagSeconds int      `json:"lag_seconds"`
@@ -153,11 +154,16 @@ type Sync struct {
 	sets []dataset
 	now  func() time.Time
 	// back is a reverse sync: the target is read and the old side written.
-	back bool
+	back      bool
+	checkOnly bool
 }
 
 // Options are the parts a Sync takes from its caller.
 type Options struct {
+	// CheckOnly forbids applying plans and uses source read credentials
+	// for the old side of a standby or return check.
+	CheckOnly bool
+	namespace string // derived from the move for reverse replication resources
 	// Env reads a credential. The caller decides where from; nothing here
 	// keeps or prints what it returns.
 	Env    func(string) string
@@ -185,7 +191,8 @@ func open(m Move, o Options) (*Sync, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	s := &Sync{move: m, now: o.Now}
+	s := &Sync{move: m, now: o.Now, checkOnly: o.CheckOnly}
+	o.namespace = m.replicationNamespace()
 	for _, d := range m.Datasets {
 		ds, err := openDataset(d, o)
 		if err != nil {
@@ -232,6 +239,10 @@ type RunOptions struct {
 	// Rounds stops after that many catch-up rounds; zero runs until the
 	// approval runs out.
 	Rounds int
+	// VerifyEvery schedules read-only comparisons between catch-up
+	// rounds, inside this approval's deadline. The final check still runs.
+	VerifyEvery int
+	Checked     func(Status)
 	// Report, when set, gets the status after every step.
 	Report func(Status)
 }
@@ -250,7 +261,7 @@ type RunOptions struct {
 // rounds failing in a row do.
 func (s *Sync) Run(ctx context.Context, w *transfer.Workspace, p Plan, approved string, o RunOptions) (Status, error) {
 	every, report := o.Every, o.Report
-	if p.Digest == "" || subtle.ConstantTimeCompare([]byte(approved), []byte(p.Digest)) != 1 {
+	if s.checkOnly || p.Digest == "" || subtle.ConstantTimeCompare([]byte(approved), []byte(p.Digest)) != 1 {
 		return Status{}, ErrApproval
 	}
 	if p.Blocked() {
@@ -270,6 +281,17 @@ func (s *Sync) Run(ctx context.Context, w *transfer.Workspace, p Plan, approved 
 	// finished cutover stands.
 	if err := s.allowed(w); err != nil {
 		return Status{}, err
+	}
+	if s.back {
+		var saved cutState
+		if err := w.Load(cutoverState, &saved); err != nil {
+			return Status{}, err
+		}
+		for _, d := range s.sets {
+			if pg, ok := d.(*pgSet); ok && !pg.returnPath(ctx, saved) {
+				return Status{}, ErrBlocked
+			}
+		}
 	}
 	if err := w.Spend(p.Digest); err != nil {
 		return Status{}, err
@@ -378,6 +400,16 @@ func (s *Sync) Run(ctx context.Context, w *transfer.Workspace, p Plan, approved 
 			}
 		}
 		emit("running")
+		if runErr == nil && roundErr == nil && o.VerifyEvery > 0 && o.Checked != nil && st.Rounds%o.VerifyEvery == 0 && (o.Rounds == 0 || st.Rounds < o.Rounds) && !b.Expired() {
+			sample, err := s.Check(run)
+			if err != nil {
+				sample = Status{Stage: "failed", Observed: s.now()}
+			} else if !sample.Verified() {
+				sample.Stage = "paused"
+			}
+			sample.Rounds = st.Rounds
+			o.Checked(sample)
+		}
 	}
 	switch {
 	case runErr == nil:
@@ -461,6 +493,7 @@ func merge(total, round DatasetStatus, err error) DatasetStatus {
 
 // check puts a check's answer on the totals.
 func check(total, c DatasetStatus) DatasetStatus {
+	total.RetainedBytes = c.RetainedBytes
 	total.Kind = c.Kind
 	total.Pending = c.Pending
 	total.Extra = c.Extra
@@ -476,7 +509,7 @@ func check(total, c DatasetStatus) DatasetStatus {
 // stands. A workspace that can't be read allows neither.
 func (s *Sync) allowed(w *transfer.Workspace) error {
 	if s.back {
-		if ok, err := standing(w); err != nil || !ok {
+		if ok, err := StandingFor(w, s.move); err != nil || !ok {
 			return ErrNotCutOver
 		}
 		return nil
@@ -484,7 +517,7 @@ func (s *Sync) allowed(w *transfer.Workspace) error {
 	if cut, err := CutOver(w); err != nil || cut {
 		return ErrCutOver
 	}
-	return nil
+	return CheckWorkspace(w, s.move)
 }
 
 // Back reports whether s is a reverse sync.

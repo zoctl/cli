@@ -56,10 +56,17 @@ Usage:
   zoctl version               print the version
 
 Moving data and DNS, with both sides' keys in the environment:
-  zoctl sync -move FILE (-workspace DIR [-every 5m] [-rounds N] [-report] [-back] | -check)
+  zoctl validate -move FILE
+  zoctl drill -move FILE -workspace DIR -backup DIR -restore DIR [-every 24h -rounds N] [-report]
+  zoctl recovery -move FILE -workspace DIR [-month YYYY-MM] [-json]
+  zoctl sync -move FILE -check
+  zoctl sync -move FILE -workspace DIR -back -check [-report]
+  zoctl sync -move FILE -workspace DIR [-every 5m] [-rounds N] [-report] [-back [-verify-every N]]
                               copy a move's databases and buckets to the target,
                               after you approve the plan it prints
-  zoctl cutover -move FILE -workspace DIR [-settle 1m] [-back] [-report]
+  zoctl cutover -move FILE -workspace DIR -adopt
+                              bind an older workspace to its original move locally
+  zoctl cutover -move FILE -workspace DIR [-settle 1m] [-back [-check]] [-report]
                               point the move's DNS at the target, or back again
   zoctl runner pair -console URL -contact URL -workspace DIR
                               let this workspace report its counts to the console
@@ -76,12 +83,15 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return 2
 	}
 	cmds := map[string]func(context.Context, []string) error{
-		"login":  a.login,
-		"logout": a.logout,
-		"whoami": a.whoami,
-		"moves":  a.moves,
-		"move":   a.move,
-		"open":   a.open,
+		"login":    a.login,
+		"logout":   a.logout,
+		"whoami":   a.whoami,
+		"moves":    a.moves,
+		"move":     a.move,
+		"open":     a.open,
+		"validate": func(_ context.Context, args []string) error { return movecmd.Validate(args, a.Stdout) },
+		"drill":    func(_ context.Context, args []string) error { return movecmd.Drill(args, a.Stdout) },
+		"recovery": func(_ context.Context, args []string) error { return movecmd.RecoveryReport(args, a.Stdout) },
 		"sync": func(_ context.Context, args []string) error {
 			return movecmd.Sync(args, a.Stdout, a.stdin())
 		},
@@ -516,6 +526,31 @@ func (a *App) move(ctx context.Context, args []string) error {
 	fmt.Fprintf(tw, "Ready to cut over\t%s\n", ready)
 	if !m.ReturnUntil.IsZero() {
 		fmt.Fprintf(tw, "Switch back until\t%s\n", m.ReturnUntil.Local().Format("2 Jan 2006 15:04"))
+	}
+	if m.BillingEvent != "" {
+		fmt.Fprintf(tw, "Billing event\t%s at %s\n", plain(m.BillingEvent), m.BillingAt.UTC().Format(time.RFC3339))
+	}
+	if r := m.Recovery; r != nil && r.Valid() {
+		label := plain(r.State)
+		if m.RecoveryStale {
+			label += " (stale)"
+		}
+		fmt.Fprintf(tw, "Recovery\t%s %s at %s\n", plain(r.Kind), label, r.Observed.UTC().Format(time.RFC3339))
+		if r.DNS != "" {
+			fmt.Fprintf(tw, "DNS\t%s\n", plain(r.DNS))
+		}
+		for i, d := range r.Datasets {
+			fmt.Fprintf(tw, "Dataset %d\t%s %s, reverse %t, pending %d, extra or different %d, lag %d bytes (%ds)\n", i+1, plain(d.Kind), plain(d.State), d.Reverse, d.Pending, d.Extra, d.LagBytes, d.LagSeconds)
+			if d.RetainedBytes != nil {
+				fmt.Fprintf(tw, "Retained WAL\t%d bytes\n", *d.RetainedBytes)
+			}
+			if !d.VerifiedAt.IsZero() {
+				fmt.Fprintf(tw, "Last verified\t%s\n", d.VerifiedAt.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	if r := m.Drill; r != nil && r.Valid() {
+		fmt.Fprintf(tw, "Restore drill\t%s at %s, %d files, %d bytes, %d ms\n", plain(r.State), r.Observed.UTC().Format(time.RFC3339), r.Files, r.Bytes, r.DurationMS)
 	}
 	if err := tw.Flush(); err != nil {
 		return err

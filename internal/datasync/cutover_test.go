@@ -113,6 +113,7 @@ type cutFixture struct {
 func newCut(t *testing.T) *cutFixture {
 	f := &cutFixture{src: sourcePG(), dst: newPG(), now: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}
 	f.src.lsn = "0/16B3748"
+	f.dst.lsn = f.src.lsn
 	f.src.seqs = [][]string{{"public", "orders_id_seq", "42"}}
 	f.dst.setvals[`"public"."orders_id_seq"`] = 1
 	for k, v := range f.src.tables {

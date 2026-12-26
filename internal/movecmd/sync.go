@@ -36,11 +36,18 @@ var errDiffer = errors.New("the two sides differ")
 // command's own context is over.
 const lastSend = 30 * time.Second
 
-// moveEnv takes every credential the move names out of the environment.
-// Two datasets on one provider share their names, so each is taken once.
-// The old side's write keys, the STANDBY_ names, are taken only when
-// standby is set: for a reverse sync and for switching back.
-func moveEnv(m datasync.Move, standby bool) func(string) string {
+type standbyAccess int
+
+const (
+	noStandbyKeys standbyAccess = iota
+	syncStandby
+	returnStandby
+)
+
+// moveEnv takes each credential once, even for datasets sharing a
+// provider. Only an approved reverse sync can use old-side bucket keys.
+// A return can use a standby database key for sequences and cleanup.
+func moveEnv(m datasync.Move, standby standbyAccess) func(string) string {
 	env := map[string]string{}
 	take := func(name string) {
 		if _, ok := env[name]; !ok {
@@ -58,11 +65,13 @@ func moveEnv(m datasync.Move, standby bool) func(string) string {
 			take(d.FromEnv)
 			take(d.ToEnv)
 		}
-		if !standby {
+		if standby == noStandbyKeys {
 			continue
 		}
-		for _, n := range objects.CredentialNames(d.From, "STANDBY") {
-			take(n)
+		if standby == syncStandby {
+			for _, n := range objects.CredentialNames(d.From, "STANDBY") {
+				take(n)
+			}
 		}
 		if d.BackEnv != "" {
 			take(d.BackEnv)
@@ -87,6 +96,7 @@ func printSyncPlan(out io.Writer, p datasync.Plan, back bool) {
 		case d.Kind == "mysql":
 			fmt.Fprintf(out, "dataset %d, mysql: %d tables to copy and follow, %d of them to make on the target\n", i+1, d.Tables, d.Copy)
 		case d.Kind == "redis":
+			fmt.Fprintln(out, "  Reserve the target for this move. Each pass deletes keys absent from the source. Keep other writers stopped.")
 			fmt.Fprintf(out, "dataset %d, redis: about %d keys to copy and follow, %d keys on the target now\n", i+1, d.Copy, d.Extra)
 		case back:
 			fmt.Fprintf(out, "dataset %d, %s: %d tables replicate back to the old side\n", i+1, d.Kind, d.Tables)
@@ -115,7 +125,7 @@ func printSyncStatus(out io.Writer, st datasync.Status) {
 			fmt.Fprintf(out, "%s round %d dataset %d, postgres: tables still copying %d, tables whose row counts differ %d, lag %d bytes (%ds), verified %v\n",
 				st.Stage, st.Rounds, i+1, d.Pending, d.Extra, d.LagBytes, d.LagSeconds, d.Verified)
 		case "mysql":
-			fmt.Fprintf(out, "%s round %d dataset %d, mysql: rows written %d, tables whose rows differ %d, lag %d bytes (%ds), verified %v\n",
+			fmt.Fprintf(out, "%s round %d dataset %d, mysql: rows written %d, tables different or only on target %d, lag %d bytes (%ds), verified %v\n",
 				st.Stage, st.Rounds, i+1, d.Copied, d.Extra, d.LagBytes, d.LagSeconds, d.Verified)
 		case "redis":
 			fmt.Fprintf(out, "%s round %d dataset %d, redis: keys copied %d (%d bytes), keys that differed %d, keys only on the target %d, verified %v\n",
@@ -138,13 +148,12 @@ func syncData(args []string, out io.Writer, in io.Reader) error {
 	file := flags.String("move", "", "move file")
 	dir := flags.String("workspace", "", "private directory for this sync")
 	every := flags.Duration("every", 5*time.Minute, "time between catch-up rounds")
+	verify := flags.Int("verify-every", 0, "check standby every N catch-up rounds")
 	rounds := flags.Int("rounds", 0, "stop after this many catch-up rounds; 0 runs until the limits")
 	only := flags.Bool("check", false, "compare the two sides and stop")
 	report := flags.Bool("report", false, "send status to the console the workspace is paired with")
 	back := flags.Bool("back", false, "after a cutover, copy the target's data back to the old side")
-	// The console's status has no word for which way a sync runs, so a
-	// reverse sync isn't reported: it would read as the move's own.
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *file == "" || *every < time.Second || *rounds < 0 || *report && (*only || *dir == "" || *back) {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *file == "" || *every < time.Second || *rounds < 0 || *verify < 0 || *verify > 0 && (!*back || *only) || *report && (*only && !*back || *dir == "") {
 		return errConfig
 	}
 	m, err := loadMove(out, *file)
@@ -159,7 +168,7 @@ func syncData(args []string, out io.Writer, in io.Reader) error {
 		return datasync.ErrNoData
 	}
 	if *back {
-		return syncBack(m, *dir, *every, *rounds, *only, out, in)
+		return syncBack(m, *dir, *every, *rounds, *verify, *only, *report, out, in)
 	}
 	// A database whose changes zoctl reads itself keeps how far it got in
 	// the workspace; -check writes nothing and needs none.
@@ -174,7 +183,7 @@ func syncData(args []string, out io.Writer, in io.Reader) error {
 		}
 		defer w.Close()
 	}
-	s, err := datasync.Open(m, datasync.Options{Env: moveEnv(m, false), Client: syncClient(), Workspace: w})
+	s, err := datasync.Open(m, datasync.Options{Env: moveEnv(m, noStandbyKeys), CheckOnly: *only, Client: syncClient(), Workspace: w})
 	if err != nil {
 		return err
 	}
@@ -198,26 +207,12 @@ func syncData(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintln(out, "this move has cut over; a sync would copy the source's old data over the target's")
 		return datasync.ErrCutOver
 	}
-	send := func(datasync.Status) {}
-	if *report {
-		paired, err := runner.Load(w)
-		if err != nil {
-			return err
-		}
-		client := syncClient()
-		warned := false
-		// A console that's down never stops a sync; it's said once. The
-		// last status goes out after an interrupt has ended ctx, so each
-		// send has a context of its own.
-		send = func(st datasync.Status) {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lastSend)
-			defer cancel()
-			if paired.Send(sctx, client, runner.FromSync(m, st)) != nil && !warned {
-				warned = true
-				fmt.Fprintln(out, "status not sent to the console; the sync goes on")
-			}
-		}
+	reports, err := syncReports(ctx, w, *report)
+	if err != nil {
+		return err
 	}
+	defer reports.close(out)
+	send := func(st datasync.Status) { reports.push(runner.FromSync(m, st)) }
 	p, err := s.Plan(ctx)
 	if err != nil {
 		return err
@@ -255,7 +250,7 @@ func syncData(args []string, out io.Writer, in io.Reader) error {
 // to the old side. It is the one command that writes there, so it runs only
 // while the workspace holds a finished cutover, reads the old side's keys
 // from STANDBY_ names, and has a plan and an approval of its own.
-func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only bool, out io.Writer, in io.Reader) error {
+func syncBack(m datasync.Move, dir string, every time.Duration, rounds, verify int, only, report bool, out io.Writer, in io.Reader) error {
 	if dir == "" {
 		return errConfig
 	}
@@ -266,11 +261,23 @@ func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only
 	defer w.Close()
 	// Checked before a key is read: nothing opens the old side to be
 	// written while the source is the side taking writes.
-	if ok, err := datasync.Standing(w); err != nil || !ok {
+	if ok, err := datasync.StandingFor(w, m); err != nil || !ok {
+		if errors.Is(err, datasync.ErrWorkspaceMove) {
+			fmt.Fprintln(out, "cannot verify the original move for this workspace. No standby credentials were read")
+			return err
+		}
 		fmt.Fprintln(out, "this move hasn't cut over, or has switched back; a reverse sync writes to the old side only while the target is the one taking writes")
 		return datasync.ErrNotCutOver
 	}
-	s, err := datasync.OpenBack(m, datasync.Options{Env: moveEnv(m, true), Client: syncClient()})
+	m, err = datasync.WorkspaceMove(w, m)
+	if err != nil {
+		return err
+	}
+	keys := syncStandby
+	if only {
+		keys = noStandbyKeys
+	}
+	s, err := datasync.OpenBack(m, datasync.Options{Env: moveEnv(m, keys), CheckOnly: only, Client: syncClient()})
 	if errors.Is(err, datasync.ErrNoWayBack) {
 		fmt.Fprintln(out, "a database in the move file has no back_env, so its rows have no way back")
 	}
@@ -280,8 +287,48 @@ func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only
 	defer s.Close()
 	ctx, stop := interruptContext()
 	defer stop()
+	reports, err := syncReports(ctx, w, report)
+	if err != nil {
+		return err
+	}
+	defer reports.close(out)
+	record := func(st datasync.Status) error {
+		state := "running"
+		switch st.Stage {
+		case "verified":
+			state = "verified"
+		case "failed", "interrupted":
+			state = "failed"
+		case "paused":
+			state = "blocked"
+		}
+		snap := dataSnapshot(m, "standby", state, st.Datasets)
+		reports.push(snapshotReport(m, snap))
+		if state == "running" {
+			return nil
+		}
+		return recordSnapshot(w, m, snap)
+	}
 	if only {
+		unlock, err := w.Lock()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if ok, err := datasync.StandingFor(w, m); err != nil {
+			return err
+		} else if !ok {
+			return datasync.ErrNotCutOver
+		}
 		st, err := s.Check(ctx)
+		if err != nil {
+			st.Stage = "failed"
+		} else if !st.Verified() {
+			st.Stage = "paused"
+		}
+		if saveErr := record(st); saveErr != nil {
+			return saveErr
+		}
 		if err != nil {
 			return err
 		}
@@ -298,6 +345,16 @@ func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only
 		return err
 	}
 	printSyncPlan(out, p, true)
+	fmt.Fprintf(out, "Standby schedule starts on approval, then every %s for ", every)
+	if rounds > 0 {
+		fmt.Fprintf(out, "%d catch-up rounds or until the limits.\n", rounds)
+	} else {
+		fmt.Fprintln(out, "the remaining approval window.")
+	}
+	if verify > 0 {
+		fmt.Fprintf(out, "Verify standby every %d catch-up rounds and on stopping.\n", verify)
+	}
+	p.Digest = transfer.Digest([]byte("standby-schedule-v1"), []byte(fmt.Sprint(verify)), []byte(p.Digest), []byte(fmt.Sprint(every)), []byte(fmt.Sprint(rounds)))
 	if p.Blocked() {
 		return datasync.ErrBlocked
 	}
@@ -308,7 +365,18 @@ func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only
 		return errConfig
 	}
 	fmt.Fprintln(out, "syncing back; interrupt once to stop it")
-	st, err := s.Run(ctx, w, p, approved, datasync.RunOptions{Every: every, Rounds: rounds, Report: func(st datasync.Status) { printSyncStatus(out, st) }})
+	var historyErr error
+	sample := func(st datasync.Status) {
+		printSyncStatus(out, st)
+		if saveErr := record(st); saveErr != nil {
+			historyErr = saveErr
+			fmt.Fprintln(out, "Could not save the local recovery summary.")
+		}
+	}
+	st, err := s.Run(ctx, w, p, approved, datasync.RunOptions{Every: every, Rounds: rounds, VerifyEvery: verify, Checked: func(st datasync.Status) {
+		sample(st)
+		reports.resume(snapshotReport(m, dataSnapshot(m, "standby", "running", st.Datasets)))
+	}, Report: sample})
 	switch {
 	case errors.Is(err, transfer.ErrBusy):
 		fmt.Fprintln(out, "another sync or a cutover is using this workspace; nothing was copied and the approval isn't spent")
@@ -322,6 +390,9 @@ func syncBack(m datasync.Move, dir string, every time.Duration, rounds int, only
 		return err
 	}
 	fmt.Fprintf(out, "%s; this approval can't run again, plan again for more\n", st.Stage)
+	if err == nil && historyErr != nil {
+		return historyErr
+	}
 	return err
 }
 

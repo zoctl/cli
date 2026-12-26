@@ -42,6 +42,7 @@ type rdValue struct {
 	Present bool
 	Payload string
 	TTL     time.Duration
+	sampled time.Time
 }
 
 // rdItem is a key to write.
@@ -188,6 +189,17 @@ func (s *redisSet) Start(ctx context.Context, plan DatasetPlan, b *transfer.Budg
 	if plan.work != "new" && plan.work != "resume" {
 		return DatasetStatus{Kind: "redis"}, ErrMove
 	}
+	// The workspace lock cannot exclude a separate Redis writer while
+	// the operator reviews a plan. Do not claim a newly occupied target.
+	if plan.work == "new" {
+		n, err := s.dst.Size(ctx)
+		if err != nil {
+			return DatasetStatus{Kind: "redis"}, err
+		}
+		if n != 0 {
+			return DatasetStatus{Kind: "redis", Findings: []string{findingNotEmpty}}, ErrBlocked
+		}
+	}
 	// Said before the first write, so a pass cut short is taken up again.
 	if err := s.w.Save(s.stateName(), rdState{Source: s.srcID, Target: s.dstID}); err != nil {
 		return DatasetStatus{Kind: "redis"}, err
@@ -299,7 +311,7 @@ func (s *redisSet) compare(ctx context.Context, keys []string, b *transfer.Budge
 		if !v.Present || v.TTL == 0 {
 			continue
 		}
-		if to[i].Present && (to[i].Payload == v.Payload || s.same(ctx, k)) {
+		if to[i].Present && sameExpiry(v, to[i]) && (to[i].Payload == v.Payload || s.same(ctx, k)) {
 			continue
 		}
 		st.Pending++
@@ -319,6 +331,15 @@ func (s *redisSet) compare(ctx context.Context, keys []string, b *transfer.Budge
 	st.Copied += int64(len(copy))
 	st.Bytes += bytes
 	return nil
+}
+
+// PTTL is relative to the server read. Compare deadlines with a small
+// allowance for pipelining, never equating a persistent and expiring key.
+func sameExpiry(a, b rdValue) bool {
+	if a.TTL < 0 || b.TTL < 0 {
+		return a.TTL == b.TTL
+	}
+	return a.sampled.Add(a.TTL).Sub(b.sampled.Add(b.TTL)).Abs() <= 100*time.Millisecond
 }
 
 // same reports whether a key holds the same value on both sides when their

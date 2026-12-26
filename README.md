@@ -14,7 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/zoctl/cli/main/install.sh | sh
 
 It checks the binary against `checksums.txt` and puts it in `~/.local/bin`.
 Set `ZOCTL_VERSION` or `ZOCTL_INSTALL_DIR` on the `sh` to change either.
-The Windows build is on the [releases page](https://github.com/zoctl/cli/releases).
+The [Windows build](https://github.com/zoctl/cli/releases) can read the
+console. Use Linux or macOS for workspace locks, sync, cutover and drills.
 
 From source:
 
@@ -54,12 +55,19 @@ through zoctl.
 Database URLs have to use TLS: `sslmode=require` or stricter, `tls=true`,
 `rediss://`.
 
-For 30 days after the cutover, or the move's `return_days`, `cutover -back` switches DNS back and
-`sync -back` copies what the target took to the old side first, with
-`STANDBY_*` keys. MySQL and Redis have no `sync -back` yet.
+Use `zoctl validate -move move.json` before connecting. Keep the original
+file and workspace through the return window. A return requires verified
+data. MySQL and Redis have no reverse sync. A reverse bucket sync retains
+objects deleted on the target.
 
 It's tested against fakes and two local Postgres 17 servers only. MySQL and
 Redis haven't met a real server.
+
+## Documentation
+
+| Guide | Covers |
+| --- | --- |
+| [Data and recovery](docs/recovery.md) | Move files, return checks, standby schedules, restore drills and local reports |
 
 ## Development
 
