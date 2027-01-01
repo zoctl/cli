@@ -1,0 +1,5 @@
+zoctl CLI
+Copyright (c) 2026 Zoxobit LLC
+
+The MIT license in LICENSE covers this project's code. Dependencies listed
+in go.mod retain their own licenses.

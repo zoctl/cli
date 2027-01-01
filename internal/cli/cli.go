@@ -1,5 +1,5 @@
-// Package cli is the zoctl command line: sign in to the zoctl console and
-// read your organization's moves from a terminal.
+// Package cli signs a terminal in to the zoctl console, reads moves and
+// runs data sync, DNS cutover and recovery checks with the customer's keys.
 package cli
 
 import (

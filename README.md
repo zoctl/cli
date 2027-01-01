@@ -75,6 +75,11 @@ Redis haven't met a real server.
 make check
 ```
 
+## Security
+
+See [SECURITY.md](SECURITY.md) for private reporting and what to leave out
+of a report.
+
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
